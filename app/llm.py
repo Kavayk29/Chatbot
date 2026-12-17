@@ -1,3 +1,5 @@
+from collections.abc import AsyncIterator
+
 from google import genai
 from google.genai import types
 
@@ -29,3 +31,14 @@ async def generate_reply(message: str) -> ChatResponse:
             output_tokens=usage.candidates_token_count or 0,
         ),
     )
+
+
+async def stream_reply(message: str) -> AsyncIterator[str]:
+    """Yield the reply from Gemini piece by piece, as soon as each piece arrives."""
+    stream = await client.aio.models.generate_content_stream(
+        model=settings.gemini_model,
+        contents=message,
+    )
+    async for chunk in stream:
+        if chunk.text:
+            yield chunk.text

@@ -4,3 +4,6 @@ __pycache__/
 .env
 .pytest_cache/
 .vscode/
+# Postman local workspace files
+.postman/
+postman/
