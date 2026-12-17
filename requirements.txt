@@ -2,3 +2,5 @@ fastapi
 uvicorn[standard]
 pydantic-settings
 google-genai
+redis
+asyncpg
