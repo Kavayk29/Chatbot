@@ -14,6 +14,12 @@ A production-style FastAPI service that sits between client apps and an LLM (Goo
 - **Per-conversation lock.** Two requests can't write to the same chat at the same time; the second one gets a 409.
 - **Configuration from environment variables** with fail-fast validation at startup (pydantic-settings).
 
+## Architecture
+
+![Architecture: client, FastAPI app, Gemini API, Redis and Postgres](docs/architecture.png)
+
+Dashed arrows with a status code are early exits. The web UI and the archive job are also dashed because they are not built yet.
+
 ## How a request flows
 
 ```
@@ -57,7 +63,7 @@ app/
 docker-compose.yml    # local Redis and Postgres
 ```
 
-Each layer only talks to the one below it. Switching the LLM provider changes only `llm.py`, and switching databases changes only `storage.py`.
+The router calls `llm.py` for the reply, and `chat_service.py` calls it only to summarize old messages. Switching the LLM provider changes only `llm.py`, and switching databases changes only `storage.py`.
 
 ## Run locally
 
