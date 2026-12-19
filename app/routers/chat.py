@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends, Request
 from fastapi.sse import EventSourceResponse, ServerSentEvent
 
-from app.auth import verify_api_key
+from app.auth import get_current_user
 from app.chat_service import Turn, finish_turn, release_turn, start_turn
 from app.config import get_settings
 from app.llm import generate_reply, stream_reply
@@ -12,7 +12,7 @@ settings = get_settings()
 router = APIRouter(
     prefix="/chat",
     tags=["chat"],
-    dependencies=[Depends(verify_api_key)],
+    dependencies=[Depends(get_current_user)],
 )
 
 

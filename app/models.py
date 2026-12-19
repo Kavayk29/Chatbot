@@ -1,6 +1,52 @@
+from datetime import datetime
+
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.config import get_settings
+
+
+class User(BaseModel):
+    """The person or app making the request."""
+
+    id: int
+    name: str
+
+
+class Session(BaseModel):
+    """One login on one browser, stored in Redis."""
+
+    user: User
+    created_at: float  # unix time
+
+
+class ApiKeyLogin(BaseModel):
+    api_key: str
+
+
+class Me(BaseModel):
+    """What GET /auth/me returns."""
+
+    user: User | None  # None = not logged in
+    google_login: bool
+    max_input_chars: int
+
+
+class ChatMessage(BaseModel):
+    role: str
+    text: str
+    created_at: datetime
+
+
+class ConversationItem(BaseModel):
+    """One line in the list of chats."""
+
+    id: str
+    title: str
+    updated_at: datetime
+
+
+class ConversationDetail(ConversationItem):
+    messages: list[ChatMessage]
 
 
 class ChatRequest(BaseModel):

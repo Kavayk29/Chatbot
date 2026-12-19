@@ -4,10 +4,9 @@ This file knows nothing about Gemini or Redis, so it stays easy to test and reus
 """
 
 import math
-from dataclasses import dataclass, field
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 # Rough rule for English text: 1 token is about 4 characters.
 CHARS_PER_TOKEN = 4
@@ -20,12 +19,16 @@ class Message(BaseModel):
     text: str
 
 
-@dataclass
-class Conversation:
-    """A chat's memory: the rolling summary of old messages plus the recent messages, word for word."""
+class Conversation(BaseModel):
+    """What the LLM gets: the rolling summary of old messages plus the recent messages, word for word.
 
+    Postgres keeps every message, including the summarized ones, so the user can still read them.
+    """
+
+    owner_id: int  # the user this chat belongs to
     summary: str = ""
-    messages: list[Message] = field(default_factory=list)
+    summarized_count: int = 0  # how many of the oldest messages the summary replaces
+    messages: list[Message] = Field(default_factory=list)
 
 
 def estimate_tokens(text: str) -> int:

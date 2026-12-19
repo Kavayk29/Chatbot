@@ -1,3 +1,4 @@
+import secrets
 from functools import lru_cache
 
 from pydantic import Field
@@ -10,7 +11,6 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     app_name: str = "LLM Gateway"
-    gateway_api_key: str = Field(min_length=8)
     gemini_api_key: str = Field(min_length=1)
     gemini_model: str = "gemini-2.5-flash"
     max_input_chars: int = 4000
@@ -25,10 +25,22 @@ class Settings(BaseSettings):
     # Storage. Local defaults match docker-compose.yml; deployed values come from env variables.
     redis_url: str = "redis://localhost:6379/0"
     database_url: str = "postgresql://gateway:gateway_local@localhost:5432/gateway"
-    hot_idle_seconds: int = 30 * 60  # a chat idle this long is moved to the archive
-    hot_ttl_seconds: int = 24 * 60 * 60  # safety net: Redis deletes hot keys after this, even if archiving failed
-    archive_days: int = 30  # archived chats are kept this many days
+    hot_ttl_seconds: int = 24 * 60 * 60  # an unused chat leaves the Redis cache after this; Postgres still has it
+    chat_retention_days: int = 30  # chats not used for this many days are deleted
     lock_ttl_seconds: int = 120  # longest a single message may hold its conversation's lock
+    # Web login. Google login is on when both Google values are set (Google Cloud Console > OAuth client).
+    base_url: str = "http://localhost:8000"  # the address users open; Google returns them to {base_url}/auth/callback
+    google_client_id: str = ""
+    google_client_secret: str = ""
+    cookie_secure: bool = False  # must be true when deployed (HTTPS)
+    session_idle_seconds: int = 7 * 24 * 60 * 60  # logged out after this long without activity
+    session_max_seconds: int = 30 * 24 * 60 * 60  # must log in again after this, even if active
+    # Signs the short-lived cookie that protects the trip to Google. Set a fixed value when running several servers.
+    oauth_state_secret: str = Field(default_factory=lambda: secrets.token_urlsafe(32))
+
+    @property
+    def google_login_enabled(self) -> bool:
+        return bool(self.google_client_id and self.google_client_secret)
 
 
 @lru_cache

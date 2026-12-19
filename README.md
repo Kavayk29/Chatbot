@@ -4,13 +4,15 @@ A production-style FastAPI service that sits between client apps and an LLM (Goo
 
 ## Features
 
-- **API-key authentication** with the `x-api-key` header. Keys are compared in constant time.
+- **Web UI with Google login**: streaming replies, the list of past chats, and delete.
+- **Two ways to authenticate.** Browsers use a session cookie (`HttpOnly`, `SameSite=Lax`, `Secure` when deployed). Other clients send an API key in `x-api-key`. Only hashes of sessions and keys are stored.
+- **Conversation ownership.** Each chat belongs to the user who started it. Anyone else gets a 404, as if it did not exist.
 - **Strict input validation.** Messages have length limits, and unknown fields are rejected with a 422 instead of being silently ignored.
 - **`POST /chat`** returns the full reply as JSON, with input and output token counts.
 - **`POST /chat/stream`** streams the reply as Server-Sent Events while the model writes it.
 - **Conversation memory.** The server creates a `conversation_id`, and clients send it back to continue a chat. Both endpoints share the same memory.
 - **Rolling summary.** When a chat exceeds its token budget, the oldest messages are folded into a summary by the LLM, so older context is kept as a gist. If summarizing fails, the chat continues without it.
-- **Hot and cold storage.** Active chats live in Redis with a TTL. Archived chats live in PostgreSQL.
+- **Permanent storage with a cache.** PostgreSQL keeps every message. Redis caches active chats, so losing Redis loses no chats. Chats unused for 30 days are deleted.
 - **Per-conversation lock.** Two requests can't write to the same chat at the same time; the second one gets a 409.
 - **Configuration from environment variables** with fail-fast validation at startup (pydantic-settings).
 
@@ -18,19 +20,19 @@ A production-style FastAPI service that sits between client apps and an LLM (Goo
 
 ![Architecture: client, FastAPI app, Gemini API, Redis and Postgres](docs/architecture.png)
 
-Dashed arrows with a status code are early exits. The web UI and the archive job are also dashed because they are not built yet.
+Dashed arrows with a status code are early exits. Browsers send a session cookie, and other clients send an API key.
 
 ## How a request flows
 
 ```
-Client ──► auth.py        check x-api-key                  (401 / 422)
+Client ──► auth.py        session cookie or API key: which user? (401)
        ──► models.py      validate the JSON body           (422)
-       ──► chat_service   find or create the conversation  (404)
+       ──► chat_service   find or create this user's chat  (404)
                           lock it                          (409)
                           load memory: Redis, then Postgres
                           add the message, fold old ones into the summary if over budget
        ──► llm.py         ask Gemini: system rules + summary + recent messages
-       ──► chat_service   save to Redis, release the lock (always, in finally)
+       ──► chat_service   save to Postgres, refresh Redis, release the lock (always, in finally)
        ──► Client         JSON reply, or an SSE stream
 ```
 
@@ -42,8 +44,10 @@ The cheap checks run first. The paid Gemini call runs only when every check has 
 |---|---|
 | API | FastAPI, Uvicorn, native SSE (`fastapi.sse`) |
 | LLM | Google Gemini via `google-genai` (async client) |
-| Hot storage | Redis 7 (`redis.asyncio`) |
-| Cold storage | PostgreSQL 17 (`asyncpg`) |
+| Permanent storage | PostgreSQL 17 (`asyncpg`) |
+| Cache, sessions, locks | Redis 7 (`redis.asyncio`) |
+| Google login | Authlib (OAuth 2.0 / OpenID Connect with PKCE) |
+| Web UI | Plain HTML, CSS and JavaScript, served by FastAPI |
 | Config | pydantic-settings |
 | Local infrastructure | Docker Compose |
 
@@ -53,13 +57,18 @@ The cheap checks run first. The paid Gemini call runs only when every check has 
 app/
 ├── main.py           # app, lifespan (connects databases on startup), /health
 ├── config.py         # all settings, read from env variables / .env
-├── auth.py           # x-api-key check
+├── auth.py           # session cookie or API key to user
+├── create_user.py    # command: add a user and print their API key
 ├── models.py         # request and response shapes
-├── routers/chat.py   # POST /chat and POST /chat/stream
+├── routers/
+│   ├── chat.py           # POST /chat and POST /chat/stream
+│   ├── conversations.py  # list, open and delete saved chats
+│   └── auth.py           # Google login, logout
 ├── chat_service.py   # one chat turn: lock, load, summarize, save, unlock
 ├── history.py        # pure logic: messages, token estimates, what to summarize
 ├── llm.py            # Gemini calls: reply, stream, summarize
-└── storage.py        # Redis (hot chats, locks) and Postgres (archive)
+├── static/           # web UI
+└── storage.py        # Postgres (users, every message) and Redis (cache, sessions, locks)
 docker-compose.yml    # local Redis and Postgres
 ```
 
@@ -77,17 +86,27 @@ pip install -r requirements.txt
 
 # 2. Configure
 copy .env.example .env            # macOS/Linux: cp .env.example .env
-#    then set GEMINI_API_KEY, and set GATEWAY_API_KEY to a long random string:
-python -c "import secrets; print(secrets.token_urlsafe(32))"
+#    then set GEMINI_API_KEY
 
 # 3. Start Redis and Postgres
 docker compose up -d
 
-# 4. Start the API
+# 4. Create a user. This prints their API key once, so copy it
+python -m app.create_user rahul
+
+# 5. Start the API
 uvicorn app.main:app --reload
 ```
 
-Open http://127.0.0.1:8000/docs for the interactive API docs.
+Open http://localhost:8000 for the web UI (log in with the API key from step 4), or http://localhost:8000/docs for the API docs.
+
+### Turn on Google login
+
+1. In [Google Cloud Console](https://console.cloud.google.com/auth/clients), create an OAuth client of type **Web application**.
+2. Add `http://localhost:8000/auth/callback` as an authorized redirect URI.
+3. Put the client ID and secret in `.env` as `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`, then restart the server.
+
+The web UI then shows "Sign in with Google" instead of the API key form. API keys keep working for other clients.
 
 ## Using the API
 
@@ -95,7 +114,7 @@ Open http://127.0.0.1:8000/docs for the interactive API docs.
 
 ```bash
 curl -X POST http://127.0.0.1:8000/chat \
-  -H "x-api-key: YOUR_GATEWAY_KEY" -H "Content-Type: application/json" \
+  -H "x-api-key: YOUR_API_KEY" -H "Content-Type: application/json" \
   -d '{"message": "My name is Kavay."}'
 ```
 
@@ -112,7 +131,7 @@ curl -X POST http://127.0.0.1:8000/chat \
 
 ```bash
 curl -X POST http://127.0.0.1:8000/chat \
-  -H "x-api-key: YOUR_GATEWAY_KEY" -H "Content-Type: application/json" \
+  -H "x-api-key: YOUR_API_KEY" -H "Content-Type: application/json" \
   -d '{"message": "What is my name?", "conversation_id": "5ec22807-bcb1-418a-8001-77f73738d96e"}'
 ```
 
@@ -120,7 +139,7 @@ curl -X POST http://127.0.0.1:8000/chat \
 
 ```bash
 curl -N -X POST http://127.0.0.1:8000/chat/stream \
-  -H "x-api-key: YOUR_GATEWAY_KEY" -H "Content-Type: application/json" \
+  -H "x-api-key: YOUR_API_KEY" -H "Content-Type: application/json" \
   -d '{"message": "Explain Redis in two sentences.", "conversation_id": "5ec22807-..."}'
 ```
 
@@ -135,15 +154,23 @@ data: " data store..."
 data: [DONE]
 ```
 
+**Manage saved chats** (same authentication):
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /conversations` | The user's chats, most recent first |
+| `GET /conversations/{id}` | Every message of one chat |
+| `DELETE /conversations/{id}` | Delete one chat permanently |
+
 ### Status codes
 
 | Code | When |
 |---|---|
 | 200 | Reply returned (JSON or stream) |
-| 401 | Wrong `x-api-key` |
-| 404 | `conversation_id` not found or expired |
+| 401 | Not logged in, expired session, or wrong `x-api-key` |
+| 404 | `conversation_id` not found, expired, or owned by another user |
 | 409 | The conversation is already answering a message |
-| 422 | Missing key, empty or too-long message, or unknown field |
+| 422 | Empty or too-long message, or unknown field |
 
 ## Configuration
 
@@ -151,23 +178,29 @@ All settings come from environment variables or `.env`. See `.env.example`.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `GATEWAY_API_KEY` | (required) | Key clients must send in `x-api-key` |
 | `GEMINI_API_KEY` | (required) | Google AI Studio key |
 | `GEMINI_MODEL` | `gemini-2.5-flash` | Model used for replies and summaries |
 | `MAX_INPUT_CHARS` | `4000` | Longest message accepted |
 | `HISTORY_MAX_TOKENS` | `8000` | Token budget for summary + messages per call |
 | `SUMMARY_MAX_TOKENS` | `500` | Cap on the rolling summary |
-| `REDIS_URL` | local Docker Redis | Hot storage |
-| `DATABASE_URL` | local Docker Postgres | Archive |
-| `HOT_IDLE_SECONDS` | `1800` | Idle time before a chat counts as finished |
-| `HOT_TTL_SECONDS` | `86400` | Safety-net expiry for chats in Redis |
-| `ARCHIVE_DAYS` | `30` | How long archived chats are kept |
+| `REDIS_URL` | local Docker Redis | Cache, sessions, locks |
+| `DATABASE_URL` | local Docker Postgres | Permanent storage |
+| `HOT_TTL_SECONDS` | `86400` | How long an unused chat stays in the cache |
+| `CHAT_RETENTION_DAYS` | `30` | Chats unused for this long are deleted |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | empty | Google login (off when empty) |
+| `BASE_URL` | `http://localhost:8000` | Public address of the app |
+| `COOKIE_SECURE` | `false` | Set to `true` when deployed over HTTPS |
+| `SESSION_IDLE_SECONDS` | `604800` | Log out after this long without activity |
+| `SESSION_MAX_SECONDS` | `2592000` | Longest a login can last |
+| `OAUTH_STATE_SECRET` | random at startup | Set a fixed value when running several servers |
 
 ## Design decisions
 
 - **The server owns the history.** Clients send only the new message and the `conversation_id`, so they can't inject fake earlier messages.
 - **The token budget is separate from the model's context window.** Every call resends the history, so the budget limits cost and latency, not just size. When the budget is exceeded, the history is trimmed to half the budget, so the summary call is needed only every few messages.
-- **The Redis TTL is longer than the idle timeout.** An archiving job can move idle chats to Postgres before Redis expires them, and the TTL is only a safety net.
+- **The summary is for the model, and the full chat is for the user.** Summarizing shortens what Gemini receives, but never deletes messages from Postgres.
+- **Sessions instead of JWTs.** Logging out deletes the session on the server, so the old cookie stops working immediately.
+- **A stranger's chat gives 404, not 403**, so nobody can find out which conversation ids exist.
 - **Errors happen before streaming starts.** Lookups and locks run as a FastAPI dependency, so a 404 or 409 is a real status code, not an error inside a 200 stream.
 
 ## Roadmap
@@ -175,9 +208,9 @@ All settings come from environment variables or `.env`. See `.env.example`.
 - [x] Auth, validation, `POST /chat`
 - [x] SSE streaming
 - [x] Conversation memory with rolling summaries, Redis and Postgres
-- [ ] Background job that archives idle chats to Postgres
-- [ ] `GET /chat/{id}` and `DELETE /chat/{id}`
-- [ ] Per-client API keys and conversation ownership
+- [x] Per-user API keys and conversation ownership
+- [x] Permanent message storage, with endpoints to list, open and delete chats
+- [x] Google login, sessions and web UI
 - [ ] Retries with backoff on 429/5xx, clean 503/504 errors
 - [ ] Structured logging of latency, tokens and cost
 - [ ] pytest suite and GitHub Actions CI

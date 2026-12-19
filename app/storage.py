@@ -1,19 +1,18 @@
-"""Storage for conversations.
+"""All database access.
 
-HOT  = Redis: chats in progress (full messages + rolling summary), fast, auto-expiring.
-COLD = Postgres: archived chats (summary + messages), kept for `archive_days`.
+Postgres is the permanent record: users, conversations and every message.
+Redis holds short-lived data: the recent part of active chats (a cache), chat locks and login sessions.
 
 The rest of the app only calls the functions in this file, so the databases can be
 swapped (for example Upstash and Neon when deployed) without changing any other file.
 """
 
-import json
-import time
 import asyncpg
 import redis.asyncio as redis
 
 from app.config import get_settings
 from app.history import Conversation, Message
+from app.models import ChatMessage, ConversationDetail, ConversationItem, Session, User
 
 settings = get_settings()
 
@@ -21,39 +20,51 @@ settings = get_settings()
 _redis: redis.Redis | None = None
 _pg_pool: asyncpg.Pool | None = None
 
-# Redis keys
-ACTIVE_INDEX = "active_conversations"  # sorted set: conversation_id -> last activity (unix time)
+TITLE_MAX_CHARS = 60
 
+CREATE_TABLES_SQL = """
+CREATE TABLE IF NOT EXISTS users (
+    id         SERIAL PRIMARY KEY,
+    name       TEXT        NOT NULL,
+    email      TEXT,
+    google_sub TEXT UNIQUE,  -- set for people who sign in with Google
+    key_hash   TEXT UNIQUE,  -- set for API users (Postman, other apps)
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+-- Two Google users may share a name, but API users are created by name, so those must be unique.
+CREATE UNIQUE INDEX IF NOT EXISTS users_api_name ON users (name) WHERE key_hash IS NOT NULL;
 
-def _messages_key(conversation_id: str) -> str:
-    return f"conv:{conversation_id}:messages"
-
-
-def _summary_key(conversation_id: str) -> str:
-    return f"conv:{conversation_id}:summary"
-
-
-CREATE_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS conversations (
-    id          TEXT PRIMARY KEY,
-    summary     TEXT        NOT NULL DEFAULT '',
-    messages    JSONB       NOT NULL DEFAULT '[]',
-    archived_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    expires_at  TIMESTAMPTZ NOT NULL
-)
+    id               TEXT PRIMARY KEY,
+    owner_id         INTEGER     NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    title            TEXT        NOT NULL,
+    summary          TEXT        NOT NULL DEFAULT '',
+    summarized_count INTEGER     NOT NULL DEFAULT 0,  -- the first N messages are covered by the summary
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS conversations_by_owner ON conversations (owner_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id              BIGSERIAL PRIMARY KEY,
+    conversation_id TEXT        NOT NULL REFERENCES conversations (id) ON DELETE CASCADE,
+    role            TEXT        NOT NULL,
+    text            TEXT        NOT NULL,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS messages_by_conversation ON messages (conversation_id, id);
 """
 
 
 # ---------- connect / disconnect ----------
 
 async def connect() -> None:
-    """Open the Redis client and the Postgres connection pool, and make sure the table exists."""
+    """Open the Redis client and the Postgres connection pool, and make sure the tables exist."""
     global _redis, _pg_pool
     _redis = redis.from_url(settings.redis_url, decode_responses=True)
     await _redis.ping()  # fail fast if Redis is not reachable
     _pg_pool = await asyncpg.create_pool(settings.database_url, min_size=1, max_size=5)
-    async with _pg_pool.acquire() as conn:
-        await conn.execute(CREATE_TABLE_SQL)
+    await _pg_pool.execute(CREATE_TABLES_SQL)
 
 
 async def disconnect() -> None:
@@ -63,48 +74,163 @@ async def disconnect() -> None:
         await _pg_pool.close()
 
 
-# ---------- HOT: Redis ----------
+# ---------- Users: Postgres ----------
+
+async def create_api_user(name: str, key_hash: str) -> User | None:
+    """Add a user who calls the API with a key. Returns None if the name is already taken."""
+    row = await _pg_pool.fetchrow(
+        """
+        INSERT INTO users (name, key_hash) VALUES ($1, $2)
+        ON CONFLICT (name) WHERE key_hash IS NOT NULL DO NOTHING
+        RETURNING id, name
+        """,
+        name, key_hash,
+    )
+    return User(**row) if row else None
+
+
+async def find_user_by_key_hash(key_hash: str) -> User | None:
+    row = await _pg_pool.fetchrow("SELECT id, name FROM users WHERE key_hash = $1", key_hash)
+    return User(**row) if row else None
+
+
+async def find_or_create_google_user(google_sub: str, email: str | None, name: str) -> User:
+    """Return the user with this Google id. A first login adds them; later logins refresh name and email."""
+    row = await _pg_pool.fetchrow(
+        """
+        INSERT INTO users (google_sub, email, name) VALUES ($1, $2, $3)
+        ON CONFLICT (google_sub) DO UPDATE SET email = EXCLUDED.email, name = EXCLUDED.name
+        RETURNING id, name
+        """,
+        google_sub, email, name,
+    )
+    return User(**row)
+
+
+# ---------- Login sessions: Redis ----------
+
+def _session_key(session_hash: str) -> str:
+    return f"session:{session_hash}"
+
+
+async def save_session(session_hash: str, session: Session, ttl_seconds: int) -> None:
+    await _redis.set(_session_key(session_hash), session.model_dump_json(), ex=ttl_seconds)
+
+
+async def load_session(session_hash: str) -> Session | None:
+    raw = await _redis.get(_session_key(session_hash))
+    return Session.model_validate_json(raw) if raw else None
+
+
+async def extend_session(session_hash: str, ttl_seconds: int) -> None:
+    await _redis.expire(_session_key(session_hash), ttl_seconds)
+
+
+async def delete_session(session_hash: str) -> None:
+    await _redis.delete(_session_key(session_hash))
+
+
+# ---------- What the LLM needs: summary + recent messages ----------
+
+def _conversation_key(conversation_id: str) -> str:
+    return f"conv:{conversation_id}"
+
 
 async def load_hot(conversation_id: str) -> Conversation | None:
-    """Return the chat from Redis, or None if it is not there."""
-    raw_messages = await _redis.lrange(_messages_key(conversation_id), 0, -1)
-    summary = await _redis.get(_summary_key(conversation_id))
-    if not raw_messages and summary is None:
-        return None
-    return Conversation(
-        summary=summary or "",
-        messages=[Message.model_validate_json(m) for m in raw_messages],
-    )
+    """Return the chat from the Redis cache, or None if it is not there."""
+    raw = await _redis.get(_conversation_key(conversation_id))
+    return Conversation.model_validate_json(raw) if raw else None
 
 
 async def save_hot(conversation_id: str, conversation: Conversation) -> None:
-    """Replace the chat in Redis with this summary and these messages, and mark it active now."""
-    messages_key = _messages_key(conversation_id)
-    summary_key = _summary_key(conversation_id)
-    # A pipeline sends all commands in one round trip; transaction=True applies them all together.
-    async with _redis.pipeline(transaction=True) as pipe:
-        pipe.delete(messages_key)
-        if conversation.messages:
-            pipe.rpush(messages_key, *[m.model_dump_json() for m in conversation.messages])
-        pipe.set(summary_key, conversation.summary)
-        pipe.expire(messages_key, settings.hot_ttl_seconds)
-        pipe.expire(summary_key, settings.hot_ttl_seconds)
-        pipe.zadd(ACTIVE_INDEX, {conversation_id: time.time()})
-        await pipe.execute()
+    """Put the chat in the cache. Redis deletes it after hot_ttl_seconds without activity."""
+    await _redis.set(_conversation_key(conversation_id), conversation.model_dump_json(), ex=settings.hot_ttl_seconds)
 
 
-async def delete_hot(conversation_id: str) -> None:
-    async with _redis.pipeline(transaction=True) as pipe:
-        pipe.delete(_messages_key(conversation_id), _summary_key(conversation_id))
-        pipe.zrem(ACTIVE_INDEX, conversation_id)
-        await pipe.execute()
+async def load_from_postgres(conversation_id: str) -> Conversation | None:
+    """Rebuild the same Conversation from the permanent record: the summary plus the messages after it."""
+    row = await _pg_pool.fetchrow(
+        "SELECT owner_id, summary, summarized_count FROM conversations WHERE id = $1", conversation_id
+    )
+    if row is None:
+        return None
+    messages = await _pg_pool.fetch(
+        "SELECT role, text FROM messages WHERE conversation_id = $1 ORDER BY id OFFSET $2",
+        conversation_id, row["summarized_count"],
+    )
+    return Conversation(**row, messages=[Message(**m) for m in messages])
 
 
-async def idle_conversation_ids() -> list[str]:
-    """IDs of hot chats with no activity for at least hot_idle_seconds."""
-    cutoff = time.time() - settings.hot_idle_seconds
-    return await _redis.zrangebyscore(ACTIVE_INDEX, min=0, max=cutoff)
+async def save_turn(conversation_id: str, conversation: Conversation) -> None:
+    """Save the last two messages (the user's message and the reply) permanently, then refresh the cache."""
+    user_message, reply = conversation.messages[-2:]
+    async with _pg_pool.acquire() as conn, conn.transaction():  # all of it is saved, or none of it
+        await conn.execute(
+            """
+            INSERT INTO conversations (id, owner_id, title, summary, summarized_count)
+            VALUES ($1, $2, $3, $4, $5)
+            ON CONFLICT (id) DO UPDATE
+            SET summary = EXCLUDED.summary, summarized_count = EXCLUDED.summarized_count, updated_at = now()
+            """,
+            conversation_id, conversation.owner_id, _make_title(user_message.text),
+            conversation.summary, conversation.summarized_count,
+        )
+        await conn.executemany(
+            "INSERT INTO messages (conversation_id, role, text) VALUES ($1, $2, $3)",
+            [(conversation_id, m.role, m.text) for m in (user_message, reply)],
+        )
+    await save_hot(conversation_id, conversation)
 
+
+def _make_title(first_message: str) -> str:
+    title = " ".join(first_message.split())  # one line, single spaces
+    return title if len(title) <= TITLE_MAX_CHARS else title[: TITLE_MAX_CHARS - 1].rstrip() + "…"
+
+
+# ---------- What the user sees: chat list and full chats ----------
+
+async def list_conversations(owner_id: int, limit: int) -> list[ConversationItem]:
+    """The user's chats, most recently used first."""
+    rows = await _pg_pool.fetch(
+        "SELECT id, title, updated_at FROM conversations WHERE owner_id = $1 ORDER BY updated_at DESC LIMIT $2",
+        owner_id, limit,
+    )
+    return [ConversationItem(**r) for r in rows]
+
+
+async def get_conversation(conversation_id: str, owner_id: int) -> ConversationDetail | None:
+    """Every message of one chat, word for word. None if it does not exist or belongs to someone else."""
+    row = await _pg_pool.fetchrow(
+        "SELECT id, title, updated_at FROM conversations WHERE id = $1 AND owner_id = $2", conversation_id, owner_id
+    )
+    if row is None:
+        return None
+    messages = await _pg_pool.fetch(
+        "SELECT role, text, created_at FROM messages WHERE conversation_id = $1 ORDER BY id", conversation_id
+    )
+    return ConversationDetail(**row, messages=[ChatMessage(**m) for m in messages])
+
+
+async def delete_conversation(conversation_id: str, owner_id: int) -> bool:
+    """Delete a chat everywhere. Returns False if it does not exist or belongs to someone else."""
+    result = await _pg_pool.execute(
+        "DELETE FROM conversations WHERE id = $1 AND owner_id = $2", conversation_id, owner_id
+    )
+    if result == "DELETE 0":
+        return False
+    await _redis.delete(_conversation_key(conversation_id))
+    return True
+
+
+async def delete_old_conversations() -> int:
+    """Delete chats not used for chat_retention_days. Returns how many were deleted."""
+    result = await _pg_pool.execute(
+        "DELETE FROM conversations WHERE updated_at < now() - make_interval(days => $1)", settings.chat_retention_days
+    )
+    return int(result.split()[-1])  # asyncpg returns e.g. "DELETE 3"
+
+
+# ---------- Locks: Redis ----------
 
 def _lock_key(conversation_id: str) -> str:
     return f"lock:conv:{conversation_id}"
@@ -121,50 +247,3 @@ async def acquire_lock(conversation_id: str) -> bool:
 
 async def release_lock(conversation_id: str) -> None:
     await _redis.delete(_lock_key(conversation_id))
-
-
-# ---------- COLD: Postgres ----------
-
-async def save_archived(conversation_id: str, conversation: Conversation) -> None:
-    """Insert the chat into the archive, or update it if it is already there (upsert)."""
-    messages_json = json.dumps([m.model_dump() for m in conversation.messages])
-    async with _pg_pool.acquire() as conn:
-        await conn.execute(
-            """
-            INSERT INTO conversations (id, summary, messages, archived_at, expires_at)
-            VALUES ($1, $2, $3::jsonb, now(), now() + make_interval(days => $4))
-            ON CONFLICT (id) DO UPDATE
-            SET summary = EXCLUDED.summary,
-                messages = EXCLUDED.messages,
-                archived_at = EXCLUDED.archived_at,
-                expires_at = EXCLUDED.expires_at
-            """,
-            conversation_id, conversation.summary, messages_json, settings.archive_days,
-        )
-
-
-async def load_archived(conversation_id: str) -> Conversation | None:
-    """Return the archived chat, or None if it does not exist or has expired."""
-    async with _pg_pool.acquire() as conn:
-        row = await conn.fetchrow(
-            "SELECT summary, messages FROM conversations WHERE id = $1 AND expires_at > now()",
-            conversation_id,
-        )
-    if row is None:
-        return None
-    return Conversation(
-        summary=row["summary"],
-        messages=[Message(**m) for m in json.loads(row["messages"])],
-    )
-
-
-async def delete_archived(conversation_id: str) -> None:
-    async with _pg_pool.acquire() as conn:
-        await conn.execute("DELETE FROM conversations WHERE id = $1", conversation_id)
-
-
-async def purge_expired_archives() -> int:
-    """Delete archived chats past their expiry date. Returns how many were deleted."""
-    async with _pg_pool.acquire() as conn:
-        result = await conn.execute("DELETE FROM conversations WHERE expires_at <= now()")
-    return int(result.split()[-1])  # asyncpg returns e.g. "DELETE 3"
