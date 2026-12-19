@@ -33,9 +33,8 @@ async function api(method, path, body) {
   }
   if (response.ok) return response;
   const detail = (await response.json().catch(() => ({}))).detail;
-  if (response.status >= 500) throw new ApiError(response.status, "The server had a problem. Please try again.");
   // FastAPI sends validation problems (422) as a list, and other errors as a text.
-  throw new ApiError(response.status, Array.isArray(detail) ? detail[0].msg : detail || "Request failed.");
+  throw new ApiError(response.status, Array.isArray(detail) ? detail[0].msg : detail || "The server had a problem. Please try again.");
 }
 
 // Server-Sent Events: events are separated by an empty line.
@@ -251,6 +250,8 @@ async function send() {
     for await (const event of readEvents(response)) {
       if (event.name === "conversation") {
         current.newId = JSON.parse(event.data).conversation_id;
+      } else if (event.name === "error") {
+        throw new ApiError(0, `The reply was cut off and not saved. ${JSON.parse(event.data).detail}`);
       } else if (event.data === "[DONE]") {
         finished = true;
       } else {

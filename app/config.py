@@ -14,8 +14,13 @@ class Settings(BaseSettings):
     gemini_api_key: str = Field(min_length=1)
     gemini_model: str = "gemini-2.5-flash"
     max_input_chars: int = 4000
-    llm_timeout_seconds: float = 30.0
-    llm_max_retries: int = 3
+    # Reliability. The time limits must add up to less than lock_ttl_seconds, or a slow chat would lose its lock.
+    llm_timeout_seconds: float = 30.0  # one attempt, or the wait for the next piece of a stream
+    llm_max_retries: int = 3  # extra attempts after the first one, for temporary errors only
+    llm_retry_base_seconds: float = 1.0  # waits about 1, 2, 4 seconds between attempts
+    llm_total_timeout_seconds: float = 60.0  # a full reply (or a stream's first word), including all retries
+    llm_stream_max_seconds: float = 90.0  # a whole streamed reply
+    summary_timeout_seconds: float = 20.0  # summarizing old messages, including retries
     # Conversation history.
     history_max_tokens: int = 8000
     system_instruction: str = "You are a helpful assistant. Answer clearly and concisely."

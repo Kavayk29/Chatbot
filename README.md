@@ -13,6 +13,7 @@ A production-style FastAPI service that sits between client apps and an LLM (Goo
 - **Conversation memory.** The server creates a `conversation_id`, and clients send it back to continue a chat. Both endpoints share the same memory.
 - **Rolling summary.** When a chat exceeds its token budget, the oldest messages are folded into a summary by the LLM, so older context is kept as a gist. If summarizing fails, the chat continues without it.
 - **Permanent storage with a cache.** PostgreSQL keeps every message. Redis caches active chats, so losing Redis loses no chats. Chats unused for 30 days are deleted.
+- **Retries and time limits.** Temporary Gemini failures are retried with exponential backoff and jitter, within a total time limit. If Gemini still fails, the user gets a clear 503 or 504.
 - **Per-conversation lock.** Two requests can't write to the same chat at the same time; the second one gets a 409.
 - **Configuration from environment variables** with fail-fast validation at startup (pydantic-settings).
 
@@ -76,7 +77,7 @@ The router calls `llm.py` for the reply, and `chat_service.py` calls it only to 
 
 ## Run locally
 
-Requirements: Python 3.11+, Docker Desktop, and a Gemini API key from [Google AI Studio](https://aistudio.google.com).
+Requirements: Python 3.12+, Docker Desktop, and a Gemini API key from [Google AI Studio](https://aistudio.google.com).
 
 ```bash
 # 1. Install
@@ -171,6 +172,10 @@ data: [DONE]
 | 404 | `conversation_id` not found, expired, or owned by another user |
 | 409 | The conversation is already answering a message |
 | 422 | Empty or too-long message, or unknown field |
+| 503 | Gemini is still unavailable after the retries |
+| 504 | Gemini did not answer within the time limit |
+
+If a stream breaks after it has started, the last event is `event: error` with a message, and the turn is not saved.
 
 ## Configuration
 
@@ -183,6 +188,10 @@ All settings come from environment variables or `.env`. See `.env.example`.
 | `MAX_INPUT_CHARS` | `4000` | Longest message accepted |
 | `HISTORY_MAX_TOKENS` | `8000` | Token budget for summary + messages per call |
 | `SUMMARY_MAX_TOKENS` | `500` | Cap on the rolling summary |
+| `LLM_TIMEOUT_SECONDS` | `30` | Limit for one attempt, or for the next piece of a stream |
+| `LLM_MAX_RETRIES` | `3` | Extra attempts after a temporary failure |
+| `LLM_TOTAL_TIMEOUT_SECONDS` | `60` | Limit for a reply, or a stream's first words, including retries |
+| `LLM_STREAM_MAX_SECONDS` | `90` | Limit for a whole streamed reply |
 | `REDIS_URL` | local Docker Redis | Cache, sessions, locks |
 | `DATABASE_URL` | local Docker Postgres | Permanent storage |
 | `HOT_TTL_SECONDS` | `86400` | How long an unused chat stays in the cache |
@@ -201,7 +210,8 @@ All settings come from environment variables or `.env`. See `.env.example`.
 - **The summary is for the model, and the full chat is for the user.** Summarizing shortens what Gemini receives, but never deletes messages from Postgres.
 - **Sessions instead of JWTs.** Logging out deletes the session on the server, so the old cookie stops working immediately.
 - **A stranger's chat gives 404, not 403**, so nobody can find out which conversation ids exist.
-- **Errors happen before streaming starts.** Lookups and locks run as a FastAPI dependency, so a 404 or 409 is a real status code, not an error inside a 200 stream.
+- **Errors happen before streaming starts.** Lookups, locks and the wait for Gemini's first words run as FastAPI dependencies, so a 404, 409 or 503 is a real status code, not an error inside a 200 stream.
+- **Only temporary failures are retried.** A wrong key or a bad request fails the same way every time. A stream is never retried after its first words, because the text would repeat.
 
 ## Roadmap
 
@@ -211,7 +221,7 @@ All settings come from environment variables or `.env`. See `.env.example`.
 - [x] Per-user API keys and conversation ownership
 - [x] Permanent message storage, with endpoints to list, open and delete chats
 - [x] Google login, sessions and web UI
-- [ ] Retries with backoff on 429/5xx, clean 503/504 errors
+- [x] Retries with backoff on 429/5xx, clean 503/504 errors
 - [ ] Structured logging of latency, tokens and cost
 - [ ] pytest suite and GitHub Actions CI
 - [ ] Docker image and deployment (Render + Upstash + Neon)
