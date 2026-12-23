@@ -1,26 +1,35 @@
 """All database access.
 
 Postgres is the permanent record: users, conversations and every message.
-Redis holds short-lived data: the recent part of active chats (a cache), chat locks and login sessions.
+Redis holds short-lived data: the recent part of active chats (a cache), live words and login sessions.
 
-The rest of the app only calls the functions in this file, so the databases can be
-swapped (for example Upstash and Neon when deployed) without changing any other file.
+This file opens the connections and holds everything about users, sessions and chats.
+message_queue.py (Postgres) and live.py (Redis) use the same connections.
 """
+
+import logging
 
 import asyncpg
 import redis.asyncio as redis
+from redis.asyncio.retry import Retry
+from redis.backoff import ConstantBackoff
+from redis.exceptions import RedisError
 
 from app.config import get_settings
 from app.history import Conversation, Message
-from app.models import ChatMessage, ConversationDetail, ConversationItem, Session, User
+from app.models import ChatMessage, ConversationDetail, ConversationItem, Session, Usage, User
 
 settings = get_settings()
+logger = logging.getLogger(__name__)
 
 # Created once at startup by connect(), closed at shutdown by disconnect().
 _redis: redis.Redis | None = None
+_live_redis: redis.Redis | None = None
 _pg_pool: asyncpg.Pool | None = None
 
 TITLE_MAX_CHARS = 60
+# The app can work without Redis for a while, so give up quickly instead of making an answer wait.
+REDIS_LIMITS = {"socket_connect_timeout": 2, "socket_timeout": 5, "retry": Retry(ConstantBackoff(0.1), 1)}
 
 CREATE_TABLES_SQL = """
 CREATE TABLE IF NOT EXISTS users (
@@ -53,25 +62,82 @@ CREATE TABLE IF NOT EXISTS messages (
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS messages_by_conversation ON messages (conversation_id, id);
+
+-- The queue (see message_queue.py). ALTER, so that databases from before the queue are upgraded too.
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 0;  -- +1 per saved answer
+ALTER TABLE messages
+    ADD COLUMN IF NOT EXISTS status            TEXT NOT NULL DEFAULT 'done'
+        CHECK (status IN ('waiting', 'processing', 'done', 'failed')),
+    ADD COLUMN IF NOT EXISTS reply_to          BIGINT REFERENCES messages (id) ON DELETE CASCADE,  -- replies only
+    ADD COLUMN IF NOT EXISTS sender_id         INTEGER REFERENCES users (id) ON DELETE CASCADE,  -- questions only
+    ADD COLUMN IF NOT EXISTS client_message_id TEXT,         -- recognizes a request that was sent twice
+    ADD COLUMN IF NOT EXISTS attempts          INTEGER NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS available_at      TIMESTAMPTZ NOT NULL DEFAULT now(),  -- not before this time
+    ADD COLUMN IF NOT EXISTS claim_token       TEXT,         -- which claim holds it
+    ADD COLUMN IF NOT EXISTS lease_until       TIMESTAMPTZ,  -- the claim ends then, unless renewed
+    ADD COLUMN IF NOT EXISTS error             TEXT,
+    ADD COLUMN IF NOT EXISTS input_tokens      INTEGER,
+    ADD COLUMN IF NOT EXISTS output_tokens     INTEGER;
+-- One answer per question, one question at a time per chat, and one row per client request.
+CREATE UNIQUE INDEX IF NOT EXISTS messages_one_reply ON messages (reply_to);
+CREATE UNIQUE INDEX IF NOT EXISTS messages_one_processing ON messages (conversation_id) WHERE status = 'processing';
+CREATE UNIQUE INDEX IF NOT EXISTS messages_client_id ON messages (sender_id, client_message_id);
+CREATE INDEX IF NOT EXISTS messages_unfinished ON messages (conversation_id, id) WHERE status <> 'done';
 """
+
+# Replies from before the queue: each one belongs to the question just before it.
+LINK_OLD_REPLIES_SQL = """
+UPDATE messages reply SET reply_to = (
+    SELECT max(question.id) FROM messages question
+    WHERE question.conversation_id = reply.conversation_id AND question.role = 'user' AND question.id < reply.id
+)
+WHERE role = 'model' AND reply_to IS NULL
+"""
+
+# Questions are answered in order, but several can be sent before the first answer is saved.
+# So a reply is sorted right after its question, not by its own id.
+IN_ORDER = "ORDER BY coalesce(reply_to, id), id"
 
 
 # ---------- connect / disconnect ----------
 
 async def connect() -> None:
     """Open the Redis client and the Postgres connection pool, and make sure the tables exist."""
-    global _redis, _pg_pool
-    _redis = redis.from_url(settings.redis_url, decode_responses=True)
+    global _redis, _live_redis, _pg_pool
+    _redis = redis.from_url(settings.redis_url, decode_responses=True, **REDIS_LIMITS)
     await _redis.ping()  # fail fast if Redis is not reachable
-    _pg_pool = await asyncpg.create_pool(settings.database_url, min_size=1, max_size=5)
-    await _pg_pool.execute(CREATE_TABLES_SQL)
+    # Reading live words blocks a connection, so it gets its own pool and cannot use up the one for sessions.
+    _live_redis = redis.from_url(
+        settings.redis_url, decode_responses=True, max_connections=settings.live_max_connections,
+        **REDIS_LIMITS | {"socket_timeout": None},  # these reads wait on purpose
+    )
+    _pg_pool = await asyncpg.create_pool(settings.database_url, min_size=1, max_size=10)
+    async with _pg_pool.acquire() as conn, conn.transaction():
+        # The API and the workers may start together, so only one of them at a time sets up the tables.
+        await conn.execute("SELECT pg_advisory_xact_lock(7230)")
+        await conn.execute(CREATE_TABLES_SQL)
+        await conn.execute(LINK_OLD_REPLIES_SQL)
 
 
 async def disconnect() -> None:
-    if _redis is not None:
-        await _redis.aclose()
+    for client in (_redis, _live_redis):
+        if client is not None:
+            await client.aclose()
     if _pg_pool is not None:
         await _pg_pool.close()
+
+
+def postgres() -> asyncpg.Pool:
+    return _pg_pool
+
+
+def cache() -> redis.Redis:
+    return _redis
+
+
+def live_cache() -> redis.Redis:
+    """For reads that wait for new data."""
+    return _live_redis
 
 
 # ---------- Users: Postgres ----------
@@ -136,53 +202,44 @@ def _conversation_key(conversation_id: str) -> str:
     return f"conv:{conversation_id}"
 
 
-async def load_hot(conversation_id: str) -> Conversation | None:
-    """Return the chat from the Redis cache, or None if it is not there."""
-    raw = await _redis.get(_conversation_key(conversation_id))
-    return Conversation.model_validate_json(raw) if raw else None
-
-
-async def save_hot(conversation_id: str, conversation: Conversation) -> None:
-    """Put the chat in the cache. Redis deletes it after hot_ttl_seconds without activity."""
-    await _redis.set(_conversation_key(conversation_id), conversation.model_dump_json(), ex=settings.hot_ttl_seconds)
-
-
-async def load_from_postgres(conversation_id: str) -> Conversation | None:
-    """Rebuild the same Conversation from the permanent record: the summary plus the messages after it."""
+async def load_conversation(conversation_id: str) -> Conversation | None:
+    """Return what the LLM needs, from the cache if it is up to date, otherwise from Postgres."""
     row = await _pg_pool.fetchrow(
-        "SELECT owner_id, summary, summarized_count FROM conversations WHERE id = $1", conversation_id
+        "SELECT owner_id, summary, summarized_count, version FROM conversations WHERE id = $1", conversation_id
     )
     if row is None:
         return None
+    cached = await _load_hot(conversation_id)
+    if cached is not None and cached.version == row["version"]:
+        return cached
     messages = await _pg_pool.fetch(
-        "SELECT role, text FROM messages WHERE conversation_id = $1 ORDER BY id OFFSET $2",
+        f"SELECT role, text FROM messages WHERE conversation_id = $1 AND status = 'done' {IN_ORDER} OFFSET $2",
         conversation_id, row["summarized_count"],
     )
     return Conversation(**row, messages=[Message(**m) for m in messages])
 
 
-async def save_turn(conversation_id: str, conversation: Conversation) -> None:
-    """Save the last two messages (the user's message and the reply) permanently, then refresh the cache."""
-    user_message, reply = conversation.messages[-2:]
-    async with _pg_pool.acquire() as conn, conn.transaction():  # all of it is saved, or none of it
-        await conn.execute(
-            """
-            INSERT INTO conversations (id, owner_id, title, summary, summarized_count)
-            VALUES ($1, $2, $3, $4, $5)
-            ON CONFLICT (id) DO UPDATE
-            SET summary = EXCLUDED.summary, summarized_count = EXCLUDED.summarized_count, updated_at = now()
-            """,
-            conversation_id, conversation.owner_id, _make_title(user_message.text),
-            conversation.summary, conversation.summarized_count,
-        )
-        await conn.executemany(
-            "INSERT INTO messages (conversation_id, role, text) VALUES ($1, $2, $3)",
-            [(conversation_id, m.role, m.text) for m in (user_message, reply)],
-        )
-    await save_hot(conversation_id, conversation)
+async def _load_hot(conversation_id: str) -> Conversation | None:
+    try:
+        raw = await _redis.get(_conversation_key(conversation_id))
+    except RedisError as error:
+        logger.warning("The cache could not be read: %r", error)
+        return None
+    return Conversation.model_validate_json(raw) if raw else None
 
 
-def _make_title(first_message: str) -> str:
+async def save_hot(conversation_id: str, conversation: Conversation) -> None:
+    """Put the chat in the cache. Redis deletes it after hot_ttl_seconds without activity."""
+    key = _conversation_key(conversation_id)
+    try:
+        await _redis.set(key, conversation.model_dump_json(), ex=settings.hot_ttl_seconds)
+        if not await _pg_pool.fetchval("SELECT 1 FROM conversations WHERE id = $1", conversation_id):
+            await _redis.delete(key)  # the user deleted the chat a moment ago
+    except RedisError as error:
+        logger.warning("The cache could not be updated: %r", error)  # its version is old now, so it is not used
+
+
+def make_title(first_message: str) -> str:
     title = " ".join(first_message.split())  # one line, single spaces
     return title if len(title) <= TITLE_MAX_CHARS else title[: TITLE_MAX_CHARS - 1].rstrip() + "…"
 
@@ -206,9 +263,21 @@ async def get_conversation(conversation_id: str, owner_id: int) -> ConversationD
     if row is None:
         return None
     messages = await _pg_pool.fetch(
-        "SELECT role, text, created_at FROM messages WHERE conversation_id = $1 ORDER BY id", conversation_id
+        f"""
+        SELECT id, role, text, created_at, status, error, reply_to, client_message_id
+        FROM messages WHERE conversation_id = $1 {IN_ORDER}
+        """,
+        conversation_id,
     )
     return ConversationDetail(**row, messages=[ChatMessage(**m) for m in messages])
+
+
+async def get_reply(question_id: int) -> tuple[str, Usage]:
+    """The saved answer to a question, with its token usage."""
+    row = await _pg_pool.fetchrow(
+        "SELECT text, input_tokens, output_tokens FROM messages WHERE reply_to = $1", question_id
+    )
+    return row["text"], Usage(input_tokens=row["input_tokens"] or 0, output_tokens=row["output_tokens"] or 0)
 
 
 async def delete_conversation(conversation_id: str, owner_id: int) -> bool:
@@ -228,22 +297,3 @@ async def delete_old_conversations() -> int:
         "DELETE FROM conversations WHERE updated_at < now() - make_interval(days => $1)", settings.chat_retention_days
     )
     return int(result.split()[-1])  # asyncpg returns e.g. "DELETE 3"
-
-
-# ---------- Locks: Redis ----------
-
-def _lock_key(conversation_id: str) -> str:
-    return f"lock:conv:{conversation_id}"
-
-
-async def acquire_lock(conversation_id: str) -> bool:
-    """Take the conversation's lock. Returns False if another request already holds it.
-
-    NX = only set if the key does not exist yet; EX = the lock expires by itself,
-    so a crashed request cannot block the conversation forever.
-    """
-    return bool(await _redis.set(_lock_key(conversation_id), "1", nx=True, ex=settings.lock_ttl_seconds))
-
-
-async def release_lock(conversation_id: str) -> None:
-    await _redis.delete(_lock_key(conversation_id))

@@ -28,6 +28,7 @@ class Conversation(BaseModel):
     owner_id: int  # the user this chat belongs to
     summary: str = ""
     summarized_count: int = 0  # how many of the oldest messages the summary replaces
+    version: int = 0  # goes up with every saved answer; shows whether the cached copy is up to date
     messages: list[Message] = Field(default_factory=list)
 
 

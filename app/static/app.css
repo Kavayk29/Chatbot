@@ -63,7 +63,10 @@ button { cursor: pointer; }
 .message { overflow-wrap: anywhere; }
 .message.user { align-self: flex-end; max-width: 85%; padding: 10px 16px; border-radius: 16px 16px 4px 16px; background: var(--side); white-space: pre-wrap; }
 .message.error { align-self: flex-start; }
-.message.waiting::after { content: "Thinking…"; color: var(--muted); }
+.message.thinking::after { content: "Thinking…"; color: var(--muted); }
+.turn { display: flex; flex-direction: column; gap: 22px; }
+.note { align-self: flex-end; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px; margin-top: -16px; font-size: 14px; color: var(--muted); }
+.note.error { color: var(--error); }
 .message.model > :first-child { margin-top: 0; }
 .message.model > :last-child { margin-bottom: 0; }
 .message h3 { margin: 18px 0 6px; font: 600 17px/1.4 Inter, sans-serif; }

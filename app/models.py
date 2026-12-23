@@ -32,9 +32,14 @@ class Me(BaseModel):
 
 
 class ChatMessage(BaseModel):
+    id: int
     role: str
     text: str
     created_at: datetime
+    status: str  # questions: waiting, processing, done or failed; replies: always done
+    error: str | None  # why it failed, written for the user
+    reply_to: int | None  # replies only: the id of the question
+    client_message_id: str | None
 
 
 class ConversationItem(BaseModel):
@@ -58,6 +63,16 @@ class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=get_settings().max_input_chars)
     # Leave out to start a new conversation; send the id from an earlier response to continue it.
     conversation_id: str | None = None
+    # A random id made by the client. If the same request is sent again after a network problem,
+    # the server recognizes it and does not save the message twice.
+    client_message_id: str | None = Field(default=None, min_length=8, max_length=64)
+
+
+class QueuedMessage(BaseModel):
+    """What POST /messages returns."""
+
+    conversation_id: str
+    message_id: int
 
 
 class Usage(BaseModel):

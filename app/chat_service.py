@@ -1,70 +1,54 @@
-"""One chat turn from start to finish: load memory, lock, summarize if needed, save.
+"""Chat logic: accept a question, and prepare what the LLM needs to answer it.
 
-The routers stay thin: they call start_turn() before asking the LLM and finish_turn()
-after it, and release_turn() always, even when something fails.
+The API calls ask(). The worker calls load_history().
 """
 
 import logging
 import math
-import uuid
-from dataclasses import dataclass
 
 from fastapi import Depends, HTTPException, status
 
-from app import storage
+from app import live, message_queue, storage
 from app.auth import get_current_user
 from app.config import get_settings
 from app.history import Conversation, Message, split_for_summary
 from app.llm import summarize
+from app.message_queue import ChatNotFound, Queued, QueueFull
 from app.models import ChatRequest, User
 
 settings = get_settings()
 logger = logging.getLogger(__name__)
 
-CHAT_BUSY = "This conversation is already answering a message. Try again when it finishes."
 CHAT_NOT_FOUND = "Conversation not found. It may have expired; start a new one without conversation_id."
+QUEUE_FULL = "Too many messages are waiting for an answer. Please wait for some of them to finish."
 
 
-@dataclass
-class Turn:
-    """Everything one request needs: which conversation, and the memory to send to the LLM."""
-
-    conversation_id: str
-    conversation: Conversation
-
-
-async def start_turn(chat_request: ChatRequest, user: User = Depends(get_current_user)) -> Turn:
-    """Load (or create) the conversation, lock it, add the new message and fold old ones if needed."""
-    if chat_request.conversation_id is None:
-        conversation_id = str(uuid.uuid4())  # new chat: the server makes the id
-        conversation: Conversation | None = Conversation(owner_id=user.id)
-    else:
-        conversation_id = chat_request.conversation_id
-        conversation = None  # loaded below, after the lock is held
-
-    if not await storage.acquire_lock(conversation_id):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=CHAT_BUSY,
-        )
-
+async def ask(chat_request: ChatRequest, user: User = Depends(get_current_user)) -> Queued:
+    """Save the question in the queue and show it on the chat's open pages."""
     try:
-        if conversation is None:
-            # The Redis cache first, then the permanent record in Postgres.
-            conversation = await storage.load_hot(conversation_id) or await storage.load_from_postgres(conversation_id)
-            # Someone else's chat also gives 404, not 403: a stranger should not learn that the id exists.
-            if conversation is None or conversation.owner_id != user.id:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail=CHAT_NOT_FOUND,
-                )
+        queued = await message_queue.enqueue(
+            user.id, chat_request.message, chat_request.conversation_id, chat_request.client_message_id
+        )
+    except ChatNotFound:
+        # Someone else's chat also gives 404, not 403: a stranger should not learn that the id exists.
+        raise HTTPException(status.HTTP_404_NOT_FOUND, CHAT_NOT_FOUND)
+    except QueueFull:
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, QUEUE_FULL)
+    if queued.is_new:
+        await live.publish(
+            queued.conversation_id, "queued", queued.message_id,
+            text=chat_request.message, client_message_id=chat_request.client_message_id,
+        )
+    return queued
 
-        conversation.messages.append(Message(role="user", text=chat_request.message))
-        conversation = await _fold_old_messages(conversation)
-        return Turn(conversation_id=conversation_id, conversation=conversation)
-    except BaseException:
-        await storage.release_lock(conversation_id)  # never leave the chat locked after an error
-        raise
+
+async def load_history(conversation_id: str, question: Message) -> Conversation | None:
+    """What the LLM gets: the summary, the finished messages before this question, and the question."""
+    conversation = await storage.load_conversation(conversation_id)
+    if conversation is None:
+        return None
+    conversation.messages.append(question)
+    return await _fold_old_messages(conversation)
 
 
 async def _fold_old_messages(conversation: Conversation) -> Conversation:
@@ -88,13 +72,3 @@ async def _fold_old_messages(conversation: Conversation) -> Conversation:
             "messages": to_keep,
         }
     )
-
-
-async def finish_turn(turn: Turn, reply: str) -> None:
-    """Save the user's message, the reply and the updated memory."""
-    turn.conversation.messages.append(Message(role="model", text=reply))
-    await storage.save_turn(turn.conversation_id, turn.conversation)
-
-
-async def release_turn(turn: Turn) -> None:
-    await storage.release_lock(turn.conversation_id)

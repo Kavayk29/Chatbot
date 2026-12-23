@@ -1,4 +1,4 @@
-"""All calls to Gemini: the reply, the streamed reply and the summary.
+"""All calls to Gemini: the streamed reply and the summary.
 
 Temporary failures are retried. If Gemini still fails, callers get an LLMError that is safe to show to the user.
 """
@@ -33,13 +33,15 @@ client = genai.Client(
 class LLMError(Exception):
     """Gemini could not answer. The message is written for the user."""
 
-    status_code = 503
     message = "The AI service is busy. Please try again in a moment."
 
 
 class LLMTimeoutError(LLMError):
-    status_code = 504
     message = "The AI service took too long to answer. Please try again."
+
+
+class EmptyReplyError(LLMError):
+    message = "The AI service gave no answer to this message. Please try again or change it."
 
 
 # ---------- Retries ----------
@@ -70,7 +72,7 @@ async def _with_retries[T](call: Callable[[], Awaitable[T]], total_seconds: floa
                         return await call()
                 except Exception as error:
                     if not _is_temporary(error):
-                        raise  # our own mistake, such as a wrong key: a 500, with the reason in the logs
+                        raise  # our own mistake, such as a wrong key
                     logger.warning("Gemini attempt %d of %d failed: %r", attempt, attempts, error)
                     if attempt == attempts:
                         raise _to_llm_error(error) from error
@@ -99,62 +101,59 @@ def _build_request(conversation: Conversation) -> tuple[list[types.Content], typ
     return contents, types.GenerateContentConfig(system_instruction=system)
 
 
-async def generate_reply(conversation: Conversation) -> tuple[str, Usage]:
-    """Send the conversation to Gemini and return the reply plus token usage."""
-    contents, config = _build_request(conversation)
-    response = await _with_retries(
-        lambda: client.aio.models.generate_content(
-            model=settings.gemini_model,
-            contents=contents,
-            config=config,
-        ),
-        settings.llm_total_timeout_seconds,
-    )
-    usage = response.usage_metadata
-    return response.text or "", Usage(
-        input_tokens=usage.prompt_token_count or 0,
-        output_tokens=usage.candidates_token_count or 0,
-    )
+class ReplyStream:
+    """The pieces of a reply. `usage` is complete once the last piece was read."""
 
+    def __init__(self, deadline: float) -> None:
+        self.usage = Usage(input_tokens=0, output_tokens=0)
+        self._deadline = deadline
+        self.first = ""
+        self._texts: AsyncIterator[str] | None = None
 
-async def open_stream(conversation: Conversation) -> AsyncIterator[str]:
-    """Wait for Gemini's first words, then return an iterator over the whole reply.
-
-    Until the first words arrive, nothing was sent to the user, so failures can be retried
-    and reported with a real status code. After that a retry would repeat text.
-    """
-    contents, config = _build_request(conversation)
-    deadline = asyncio.get_running_loop().time() + settings.llm_stream_max_seconds
-
-    async def start() -> tuple[AsyncIterator[str], str]:
-        stream = await client.aio.models.generate_content_stream(
+    async def open(self, contents: list[types.Content], config: types.GenerateContentConfig) -> None:
+        """Start the reply and wait for its first words."""
+        chunks = await client.aio.models.generate_content_stream(
             model=settings.gemini_model,
             contents=contents,
             config=config,
         )
-        texts = (chunk.text async for chunk in stream if chunk.text)
-        return texts, await anext(texts, "")
+        self._texts = self._read(chunks)
+        self.first = await anext(self._texts, "")
 
-    texts, first = await _with_retries(start, settings.llm_total_timeout_seconds)
-    return _read_stream(texts, first, deadline)
+    async def _read(self, chunks: AsyncIterator[types.GenerateContentResponse]) -> AsyncIterator[str]:
+        async for chunk in chunks:
+            if usage := chunk.usage_metadata:  # each chunk reports the totals so far
+                self.usage = Usage(
+                    input_tokens=usage.prompt_token_count or 0,
+                    output_tokens=usage.candidates_token_count or 0,
+                )
+            if chunk.text:
+                yield chunk.text
+
+    async def __aiter__(self) -> AsyncIterator[str]:
+        """Yield the first piece and then the rest. Raises LLMError if the stream breaks or gets stuck."""
+        yield self.first
+        while True:
+            seconds_left = self._deadline - asyncio.get_running_loop().time()
+            try:
+                async with asyncio.timeout(min(settings.llm_timeout_seconds, seconds_left)):
+                    piece = await anext(self._texts, None)
+            except Exception as error:
+                logger.warning("Gemini stream broke: %r", error)
+                raise _to_llm_error(error) from error
+            if piece is None:
+                return
+            yield piece
 
 
-async def _read_stream(texts: AsyncIterator[str], first: str, deadline: float) -> AsyncIterator[str]:
-    """Yield the first piece and then the rest. Raises LLMError if the stream breaks or gets stuck."""
-    if not first:
-        return
-    yield first
-    while True:
-        seconds_left = deadline - asyncio.get_running_loop().time()
-        try:
-            async with asyncio.timeout(min(settings.llm_timeout_seconds, seconds_left)):
-                piece = await anext(texts, None)
-        except Exception as error:
-            logger.warning("Gemini stream broke: %r", error)
-            raise _to_llm_error(error) from error
-        if piece is None:
-            return
-        yield piece
+async def open_stream(conversation: Conversation) -> ReplyStream:
+    """Ask Gemini and wait for the first words. Until they arrive, temporary failures are retried here."""
+    contents, config = _build_request(conversation)
+    stream = ReplyStream(asyncio.get_running_loop().time() + settings.llm_stream_max_seconds)
+    await _with_retries(lambda: stream.open(contents, config), settings.llm_total_timeout_seconds)
+    if not stream.first:  # for example, blocked by Gemini's safety filter
+        raise EmptyReplyError()
+    return stream
 
 
 SUMMARY_PROMPT = """You maintain the running summary of a conversation between a user and an AI assistant.

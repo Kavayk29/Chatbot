@@ -3,14 +3,13 @@ import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import FastAPI
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.sessions import SessionMiddleware
 
 from app import storage
 from app.config import get_settings
-from app.llm import LLMError
 from app.routers import auth, chat, conversations
 
 settings = get_settings()
@@ -49,7 +48,7 @@ async def lifespan(app: FastAPI):
     await storage.disconnect()
 
 
-app = FastAPI(title=settings.app_name, version="0.2.0", lifespan=lifespan)
+app = FastAPI(title=settings.app_name, version="0.3.0", lifespan=lifespan)
 # Used only by the Google login, to remember the request for the few minutes the user is on Google's page.
 app.add_middleware(
     SessionMiddleware,
@@ -63,12 +62,6 @@ app.include_router(auth.router)
 app.include_router(chat.router)
 app.include_router(conversations.router)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
-
-
-@app.exception_handler(LLMError)
-async def llm_error(request: Request, error: LLMError) -> JSONResponse:
-    """Gemini failed even after the retries: 503 (busy) or 504 (too slow) with a clear message."""
-    return JSONResponse({"detail": error.message}, status_code=error.status_code)
 
 
 @app.get("/", include_in_schema=False)

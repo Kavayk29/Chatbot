@@ -1,14 +1,17 @@
 // The chat page. It talks to the same API as Postman; the browser adds the session cookie by itself.
 
 const $ = (id) => document.getElementById(id);
-const CHAT_CUT_OFF = "The reply was cut off and not saved. Please send your message again.";
 
 let chats = [];
-// The chat on screen. A reply that is still streaming keeps its own reference, so switching chats is safe.
-let view = newView(null);
+let view = newView(null); // the chat on screen
 
 function newView(id) {
-  return { id, busy: false };
+  return {
+    id,
+    items: [], // one per question: { id, clientId, text, status, error, reply, node }
+    posting: Promise.resolve(), // messages are sent to the server one after the other, to keep their order
+    source: null, // the live connection
+  };
 }
 
 // ---------- Calling the server ----------
@@ -35,27 +38,6 @@ async function api(method, path, body) {
   const detail = (await response.json().catch(() => ({}))).detail;
   // FastAPI sends validation problems (422) as a list, and other errors as a text.
   throw new ApiError(response.status, Array.isArray(detail) ? detail[0].msg : detail || "The server had a problem. Please try again.");
-}
-
-// Server-Sent Events: events are separated by an empty line.
-async function* readEvents(response) {
-  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-  let buffer = "";
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) return;
-    buffer = (buffer + value).replaceAll("\r\n", "\n");
-    let end;
-    while ((end = buffer.indexOf("\n\n")) >= 0) {
-      const event = { name: "message", data: "" };
-      for (const line of buffer.slice(0, end).split("\n")) {
-        if (line.startsWith("event:")) event.name = line.slice(6).trim();
-        if (line.startsWith("data:")) event.data += line.slice(5).trim();
-      }
-      buffer = buffer.slice(end + 2);
-      if (event.data) yield event;
-    }
-  }
 }
 
 // ---------- Showing messages ----------
@@ -124,16 +106,54 @@ function renderMarkdown(target, text) {
   target.replaceChildren(out);
 }
 
-function addMessage(role, text) {
-  const node = el("div", `message ${role}`);
-  if (role === "model") renderMarkdown(node, text);
-  else node.textContent = text;
-  $("messages").append(node);
-  return node;
+// Shows one question with its answer. Status: sending, waiting, processing, done or failed.
+function drawItem(item) {
+  if (!item.node) {
+    item.node = el("div", "turn");
+    item.node.append(el("div", "message user"), el("div", "note"), el("div", "message model"));
+  }
+  const [question, note, answer] = item.node.children;
+  question.textContent = item.text;
+  const label = { sending: "Sending…", waiting: "Waiting", failed: item.error }[item.status];
+  if (note.dataset.label !== label) {
+    note.dataset.label = label ?? "";
+    note.replaceChildren(el("span", "", label));
+    if (item.status === "failed") note.append(itemButton("Retry", "POST", item, "/retry"));
+    if (item.status === "failed" || item.status === "waiting") note.append(itemButton("Remove", "DELETE", item, ""));
+  }
+  note.hidden = !label;
+  note.classList.toggle("error", item.status === "failed");
+  answer.hidden = item.status !== "processing" && item.status !== "done";
+  answer.classList.toggle("thinking", item.status === "processing" && !item.reply);
+  if (answer.dataset.text !== item.reply) {
+    answer.dataset.text = item.reply;
+    renderMarkdown(answer, item.reply);
+  }
+}
+
+function itemButton(label, method, item, action) {
+  const button = el("button", "quiet", label);
+  button.onclick = async () => {
+    button.disabled = true;
+    try {
+      await api(method, `/messages/${item.id}${action}`); // the page changes when the live event arrives
+    } catch (error) {
+      if (error.status !== 404) handleError(error); // 404: it is being answered already
+    }
+    button.disabled = false;
+  };
+  return button;
+}
+
+function drawItems(current) {
+  current.items.forEach(drawItem);
+  $("messages").replaceChildren(...current.items.map((item) => item.node));
 }
 
 function showError(text) {
-  addMessage("error", text).setAttribute("role", "alert");
+  const node = el("div", "message error", text);
+  node.setAttribute("role", "alert");
+  $("messages").append(node);
   scrollDown(true);
 }
 
@@ -182,9 +202,9 @@ function drawChats() {
 }
 
 function setView(next, title) {
+  disconnect(view);
   view = next;
   $("title").textContent = title;
-  $("send").disabled = false;
   history.replaceState(null, "", next.id ? `#${next.id}` : "/"); // a refresh opens the same chat
   closeMenu();
   drawChats();
@@ -198,21 +218,10 @@ function newChat() {
   $("input").focus();
 }
 
-async function openChat(id) {
-  const next = newView(id);
-  setView(next, chats.find((chat) => chat.id === id)?.title ?? "Chat");
+function openChat(id) {
+  setView(newView(id), chats.find((chat) => chat.id === id)?.title ?? "Chat");
   $("messages").replaceChildren();
-  try {
-    const chat = await (await api("GET", `/conversations/${encodeURIComponent(id)}`)).json();
-    if (view !== next) return; // another chat was opened meanwhile
-    $("title").textContent = chat.title;
-    $("messages").replaceChildren();
-    chat.messages.forEach((message) => addMessage(message.role, message.text));
-    scrollDown(true);
-  } catch (error) {
-    if (view !== next) return;
-    handleError(error);
-  }
+  connect(view); // the first event brings all messages
 }
 
 async function deleteChat(id) {
@@ -225,63 +234,171 @@ async function deleteChat(id) {
   }
 }
 
+// ---------- Live updates ----------
+
+// The server first sends the whole chat, then every change. The browser reconnects by itself after a lost
+// connection and gets the whole chat again, so a refresh, another device and bad wifi all work the same way.
+function connect(current) {
+  disconnect(current);
+  if (!current.id || document.hidden) return;
+  const source = new EventSource(`/conversations/${encodeURIComponent(current.id)}/events`);
+  current.source = source;
+  for (const name of ["snapshot", "queued", "started", "piece", "reset", "done", "failed", "removed", "deleted"]) {
+    source.addEventListener(name, (event) => {
+      if (view === current && current.source === source) handleEvent(current, name, JSON.parse(event.data));
+    });
+  }
+  source.onerror = async () => {
+    // CLOSED: the server refused (logged out, no such chat, server problem), so the browser does not try again.
+    if (source.readyState !== EventSource.CLOSED || current.source !== source) return;
+    current.source = null;
+    try {
+      await api("GET", `/conversations/${encodeURIComponent(current.id)}`);
+    } catch (error) {
+      if (view !== current) return;
+      if (error.status === 401 || error.status === 404) return handleError(error);
+    }
+    setTimeout(() => view === current && !current.source && connect(current), 3000);
+  };
+}
+
+function disconnect(current) {
+  current.source?.close();
+  current.source = null;
+}
+
+// A hidden tab does not need a connection. When it is shown again, it gets the current state.
+document.onvisibilitychange = () => (document.hidden ? disconnect(view) : connect(view));
+
+function handleEvent(current, name, data) {
+  const follow = nearBottom();
+  if (name === "snapshot") {
+    const first = !current.items.some((item) => item.id);
+    showSnapshot(current, data);
+    if (first || follow) scrollDown(true);
+    return;
+  }
+  if (name === "deleted") {
+    newChat();
+    return refreshChats();
+  }
+  let item = current.items.find(
+    (one) => one.id === data.message_id || (data.client_message_id && one.clientId === data.client_message_id)
+  );
+  if (name === "removed") {
+    if (!item) return;
+    current.items.splice(current.items.indexOf(item), 1);
+    item.node.remove();
+    return;
+  }
+  if (item?.status === "done") return; // an old event, from before the snapshot
+  if (!item) {
+    item = { text: "", status: "waiting", reply: "" }; // sent from another tab or device
+    current.items.push(item);
+  }
+  item.id = data.message_id;
+  if (name === "queued") {
+    item.text = data.text;
+    if (item.status === "sending") item.status = "waiting";
+  } else if (name === "started") Object.assign(item, { status: "processing", reply: "" });
+  else if (name === "piece") Object.assign(item, { status: "processing", reply: item.reply + data.text });
+  else if (name === "reset") Object.assign(item, { status: "waiting", reply: "" });
+  else if (name === "done") Object.assign(item, { status: "done", reply: data.text });
+  else if (name === "failed") Object.assign(item, { status: "failed", reply: "", error: data.error });
+  drawItem(item);
+  if (!item.node.isConnected) $("messages").append(item.node);
+  if (follow) scrollDown(true);
+  if (name === "done" || name === "queued") refreshChats();
+}
+
+function showSnapshot(current, chat) {
+  $("title").textContent = chat.title;
+  const old = current.items;
+  const items = [];
+  for (const message of chat.messages) {
+    if (message.role === "model") {
+      const question = items.find((item) => item.id === message.reply_to);
+      if (question) question.reply = message.text;
+      continue;
+    }
+    const known = old.find((item) => item.id === message.id || (item.clientId && item.clientId === message.client_message_id));
+    items.push({
+      id: message.id,
+      clientId: message.client_message_id,
+      text: message.text,
+      status: message.status,
+      error: message.error,
+      reply: "",
+      node: known?.node,
+    });
+  }
+  // Messages still on their way to the server are not in the snapshot yet.
+  items.push(...old.filter((item) => item.status === "sending" && !items.some((one) => one.clientId === item.clientId)));
+  current.items = items;
+  drawItems(current);
+}
+
+function refreshChats() {
+  loadChats().catch(() => {}); // only the list on the left; the next change tries again
+}
+
 // ---------- Sending a message ----------
 
-async function send() {
+function send() {
   const text = $("input").value.trim();
+  if (!text) return;
   const current = view;
-  if (!text || current.busy) return;
-
-  current.busy = true;
-  $("send").disabled = true;
+  const item = { clientId: newId(), text, status: "sending", reply: "" };
   document.querySelector(".start")?.remove();
-  const question = addMessage("user", text);
-  const answer = addMessage("model waiting", "");
+  current.items.push(item);
+  drawItem(item);
+  $("messages").append(item.node);
   $("input").value = "";
   resizeInput();
   scrollDown(true);
+  current.posting = current.posting.then(() => post(current, item));
+}
 
-  let reply = "";
-  let finished = false;
-  try {
-    const body = { message: text };
-    if (current.id) body.conversation_id = current.id;
-    const response = await api("POST", "/chat/stream", body);
-    for await (const event of readEvents(response)) {
-      if (event.name === "conversation") {
-        current.newId = JSON.parse(event.data).conversation_id;
-      } else if (event.name === "error") {
-        throw new ApiError(0, `The reply was cut off and not saved. ${JSON.parse(event.data).detail}`);
-      } else if (event.data === "[DONE]") {
-        finished = true;
-      } else {
-        reply += JSON.parse(event.data);
-        const follow = nearBottom();
-        answer.className = "message model";
-        renderMarkdown(answer, reply);
-        if (view === current && follow) scrollDown(true);
+function newId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+// Hands the message to the server. From then on it is safe there, even if this page is closed.
+async function post(current, item) {
+  const body = { message: item.text, client_message_id: item.clientId };
+  if (current.id) body.conversation_id = current.id;
+  let saved;
+  for (let attempt = 1; !saved; attempt++) {
+    try {
+      saved = await (await api("POST", "/messages", body)).json();
+    } catch (error) {
+      // Sending again is safe: the server knows the client_message_id and never saves a message twice.
+      if ((error.status === 0 || error.status >= 500) && attempt < 3) {
+        await new Promise((resolve) => setTimeout(resolve, 1000 * attempt));
+        continue;
       }
+      current.items = current.items.filter((one) => one.clientId !== item.clientId);
+      item.node.remove();
+      if (view !== current) return;
+      if (!$("input").value) $("input").value = item.text; // not saved, so give the message back
+      resizeInput();
+      return handleError(error);
     }
-    if (!finished) throw new ApiError(0, CHAT_CUT_OFF);
-    current.id = current.newId; // the chat exists on the server only now
-    await loadChats();
+  }
+  // A snapshot may have replaced the item meanwhile.
+  const shown = current.items.find((one) => one.clientId === item.clientId);
+  if (shown) {
+    shown.id = saved.message_id;
+    if (shown.status === "sending") shown.status = "waiting";
+    drawItem(shown);
+  }
+  if (!current.id) {
+    current.id = saved.conversation_id;
     if (view === current) {
       history.replaceState(null, "", `#${current.id}`);
-      $("title").textContent = chats.find((chat) => chat.id === current.id)?.title ?? "Chat";
-    } else if (view.id === current.id) {
-      openChat(current.id); // the user left and came back while the reply was being written
+      connect(current);
     }
-  } catch (error) {
-    if (view === current) {
-      question.remove();
-      answer.remove();
-      if (!$("input").value) $("input").value = text; // nothing was saved, so give the message back
-      resizeInput();
-      handleError(error instanceof ApiError ? error : new ApiError(0, CHAT_CUT_OFF));
-    }
-  } finally {
-    current.busy = false;
-    if (view === current) $("send").disabled = false;
+    refreshChats();
   }
 }
 
@@ -301,6 +418,7 @@ function handleError(error) {
 let googleLogin = false;
 
 function showLogin(message) {
+  disconnect(view);
   $("app").hidden = true;
   $("login").hidden = false;
   $("google-button").hidden = !googleLogin;
@@ -331,7 +449,7 @@ async function start() {
   newChat();
   try {
     await loadChats();
-    if (id) await openChat(id);
+    if (id) openChat(id);
   } catch (error) {
     handleError(error);
   }
