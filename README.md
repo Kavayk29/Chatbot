@@ -2,6 +2,8 @@
 
 [![Tests](https://github.com/Kavayk29/Chatbot/actions/workflows/tests.yml/badge.svg)](https://github.com/Kavayk29/Chatbot/actions/workflows/tests.yml)
 
+**Live demo:** https://llm-gateway-vwms.onrender.com (free plan: after 15 minutes without visitors it sleeps, and the first visit takes about a minute to wake it).
+
 A production-style FastAPI service that sits between client apps and an LLM (Google Gemini). Clients send chat messages. The gateway handles authentication, validation, conversation memory and streaming, and returns the model's reply along with token usage.
 
 ## Features
@@ -353,4 +355,4 @@ SELECT sum(cost_usd) FROM messages WHERE created_at > now() - interval '1 day';
 - [x] pytest suite
 - [x] GitHub Actions CI
 - [x] Docker image
-- [ ] Deployment (Render + Upstash + Neon)
+- [x] Deployment (Render + Upstash + Neon)
