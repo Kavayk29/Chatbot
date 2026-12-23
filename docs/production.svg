@@ -1,9 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 890" width="1200" height="890" font-family="Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="Production: one Render container with the API, the worker and a shared data layer, talking to Neon Postgres, Upstash Redis and Gemini; GitHub Actions must pass before Render deploys">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 908" width="1200" height="908" font-family="Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="Production: one Render container with the API, the worker and a shared data layer, talking to Neon Postgres, Upstash Redis and Gemini; GitHub Actions must pass before Render deploys">
   <defs>
     <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#4a5563"/></marker>
     <marker id="g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#1a7f4b"/></marker>
   </defs>
-  <rect width="1200" height="890" fill="#ffffff"/>
+  <rect width="1200" height="908" fill="#ffffff"/>
   <text x="30" y="40" font-size="22" font-weight="600" fill="#10131a">Production: one Render container, Neon and Upstash, deployed only after green tests</text>
 
   <!-- CI/CD row -->
@@ -25,7 +25,7 @@
   <text x="945" y="172" font-size="12.5" fill="#1a7f4b">new container</text>
 
   <!-- Render container -->
-  <rect x="250" y="200" width="760" height="460" rx="14" fill="#fbfcfd" stroke="#4a5563" stroke-width="1.5" stroke-dasharray="7 5"/>
+  <rect x="250" y="200" width="760" height="478" rx="14" fill="#fbfcfd" stroke="#4a5563" stroke-width="1.5" stroke-dasharray="7 5"/>
   <text x="272" y="228" font-size="15" font-weight="600" fill="#10131a">Render: free web service, one Docker container</text>
   <text x="272" y="248" font-size="13" fill="#4a5563">RUN_WORKER_IN_API=true, so lifespan in main.py starts the worker inside the API process.</text>
 
@@ -60,18 +60,21 @@
   </g>
 
   <!-- Shared data layer -->
-  <rect x="272" y="540" width="718" height="104" rx="10" fill="#f4f6f8" stroke="#9aa3ad" stroke-width="1"/>
+  <rect x="272" y="540" width="718" height="122" rx="10" fill="#f4f6f8" stroke="#9aa3ad" stroke-width="1"/>
   <text x="290" y="564" font-size="14" font-weight="600" fill="#10131a">Used by both: the only files that run Postgres and Redis commands</text>
   <g font-size="13.5" fill="#10131a">
-    <rect x="290" y="576" width="220" height="56" rx="8" fill="#ffffff" stroke="#4a5563"/>
+    <rect x="290" y="576" width="220" height="74" rx="8" fill="#ffffff" stroke="#4a5563"/>
     <text x="306" y="598" font-weight="600">message_queue.py</text>
-    <text x="306" y="618" fill="#4a5563" font-size="13">save, claim, done, fail</text>
-    <rect x="524" y="576" width="220" height="56" rx="8" fill="#ffffff" stroke="#4a5563"/>
+    <text x="306" y="618" fill="#4a5563" font-size="12.5">worker: claim, answer + done</text>
+    <text x="306" y="636" fill="#4a5563" font-size="12.5">API: save, retry, remove</text>
+    <rect x="524" y="576" width="220" height="74" rx="8" fill="#ffffff" stroke="#4a5563"/>
     <text x="540" y="598" font-weight="600">storage.py</text>
-    <text x="540" y="618" fill="#4a5563" font-size="13">users, sessions, chat copy</text>
-    <rect x="758" y="576" width="220" height="56" rx="8" fill="#ffffff" stroke="#4a5563"/>
+    <text x="540" y="618" fill="#4a5563" font-size="12.5">worker: history, Redis copy</text>
+    <text x="540" y="636" fill="#4a5563" font-size="12.5">API: users, sessions, chats</text>
+    <rect x="758" y="576" width="220" height="74" rx="8" fill="#ffffff" stroke="#4a5563"/>
     <text x="774" y="598" font-weight="600">live.py</text>
-    <text x="774" y="618" fill="#4a5563" font-size="13">worker writes words, API reads</text>
+    <text x="774" y="618" fill="#4a5563" font-size="12.5">worker: writes live words</text>
+    <text x="774" y="636" fill="#4a5563" font-size="12.5">API: reads them for the page</text>
   </g>
 
   <!-- Clients -->
@@ -108,20 +111,20 @@
 
   <!-- Databases -->
   <g font-size="14" fill="#10131a">
-    <path d="M300 740v90a130 22 0 0 0 260 0v-90" fill="#eef3fa" stroke="#0b4f8a" stroke-width="1.5"/>
-    <ellipse cx="430" cy="740" rx="130" ry="22" fill="#eef3fa" stroke="#0b4f8a" stroke-width="1.5"/>
-    <text x="430" y="790" text-anchor="middle" font-weight="600">Neon Postgres</text>
-    <text x="430" y="810" text-anchor="middle" font-size="13" fill="#4a5563">users, chats, every message, the queue</text>
-    <text x="430" y="828" text-anchor="middle" font-size="13" fill="#4a5563">kept until deleted (30-day cleanup)</text>
-    <path d="M700 740v90a130 22 0 0 0 260 0v-90" fill="#fbeeee" stroke="#c1121f" stroke-width="1.5"/>
-    <ellipse cx="830" cy="740" rx="130" ry="22" fill="#fbeeee" stroke="#c1121f" stroke-width="1.5"/>
-    <text x="830" y="790" text-anchor="middle" font-weight="600">Upstash Redis</text>
-    <text x="830" y="810" text-anchor="middle" font-size="13" fill="#4a5563">sessions, recent chats, live words</text>
-    <text x="830" y="828" text-anchor="middle" font-size="13" fill="#4a5563">every key expires by itself</text>
+    <path d="M300 758v90a130 22 0 0 0 260 0v-90" fill="#eef3fa" stroke="#0b4f8a" stroke-width="1.5"/>
+    <ellipse cx="430" cy="758" rx="130" ry="22" fill="#eef3fa" stroke="#0b4f8a" stroke-width="1.5"/>
+    <text x="430" y="808" text-anchor="middle" font-weight="600">Neon Postgres</text>
+    <text x="430" y="828" text-anchor="middle" font-size="13" fill="#4a5563">users, chats, every message, the queue</text>
+    <text x="430" y="846" text-anchor="middle" font-size="13" fill="#4a5563">kept until deleted (30-day cleanup)</text>
+    <path d="M700 758v90a130 22 0 0 0 260 0v-90" fill="#fbeeee" stroke="#c1121f" stroke-width="1.5"/>
+    <ellipse cx="830" cy="758" rx="130" ry="22" fill="#fbeeee" stroke="#c1121f" stroke-width="1.5"/>
+    <text x="830" y="808" text-anchor="middle" font-weight="600">Upstash Redis</text>
+    <text x="830" y="828" text-anchor="middle" font-size="13" fill="#4a5563">sessions, recent chats, live words</text>
+    <text x="830" y="846" text-anchor="middle" font-size="13" fill="#4a5563">every key expires by itself</text>
   </g>
-  <path d="M430 664V714" stroke="#0b4f8a" stroke-width="1.5" fill="none" marker-start="url(#a)" marker-end="url(#a)"/>
-  <text x="442" y="695" font-size="12.5" fill="#4a5563">SQL + LISTEN/NOTIFY, sslmode=require</text>
-  <path d="M830 664V714" stroke="#c1121f" stroke-width="1.5" fill="none" marker-start="url(#a)" marker-end="url(#a)"/>
-  <text x="842" y="695" font-size="12.5" fill="#4a5563">rediss:// (TLS)</text>
-  <text x="600" y="874" text-anchor="middle" font-size="13" fill="#4a5563">Locally the same code runs as two programs (API and worker), with Postgres and Redis from docker-compose.</text>
+  <path d="M430 682V732" stroke="#0b4f8a" stroke-width="1.5" fill="none" marker-start="url(#a)" marker-end="url(#a)"/>
+  <text x="442" y="713" font-size="12.5" fill="#4a5563">SQL + LISTEN/NOTIFY, sslmode=require</text>
+  <path d="M830 682V732" stroke="#c1121f" stroke-width="1.5" fill="none" marker-start="url(#a)" marker-end="url(#a)"/>
+  <text x="842" y="713" font-size="12.5" fill="#4a5563">rediss:// (TLS)</text>
+  <text x="600" y="892" text-anchor="middle" font-size="13" fill="#4a5563">Locally the same code runs as two programs (API and worker), with Postgres and Redis from docker-compose.</text>
 </svg>
