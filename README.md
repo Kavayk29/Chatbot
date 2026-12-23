@@ -1,6 +1,6 @@
 # LLM Gateway
 
-[![Tests](https://github.com/Kavayk29/Chatbot/actions/workflows/tests.yml/badge.svg)](https://github.com/Kavayk29/Chatbot/actions/workflows/tests.yml)
+[![Tests](https://github.com/Kavayk29/LLM-Gateway/actions/workflows/tests.yml/badge.svg)](https://github.com/Kavayk29/LLM-Gateway/actions/workflows/tests.yml)
 
 **Live demo:** https://llm-gateway-vwms.onrender.com (free plan: after 15 minutes without visitors it sleeps, and the first visit takes about a minute to wake it).
 
@@ -28,13 +28,11 @@ A production-style FastAPI service that sits between client apps and an LLM (Goo
 
 ## Architecture
 
-![Architecture: clients, API server, Postgres, Redis, worker and Gemini API](docs/architecture.png)
+![Production: one Render container with the API and the worker, Neon Postgres, Upstash Redis, Gemini, and GitHub Actions gating each deploy](docs/production.svg)
 
-The API and the worker are separate processes. They share only Postgres and Redis. Browsers send a session cookie, and other clients send an API key.
+The API and the worker share only Postgres and Redis. On Render they run in one container (`RUN_WORKER_IN_API=true`); locally they are two programs. Browsers send a session cookie, and other clients send an API key.
 
 ## How a message flows
-
-The numbers match the diagram.
 
 1. The page sends the question to `POST /messages`. The API checks the login (401), the body (422), the chat's owner (404) and the user's queue limit (429).
 2. The API saves it in Postgres as `waiting` and answers 202 within milliseconds.
