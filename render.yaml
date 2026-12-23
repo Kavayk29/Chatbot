@@ -6,7 +6,8 @@ services:
     runtime: docker
     plan: free  # sleeps after 15 minutes without visitors, wakes in about a minute
     healthCheckPath: /health
-    autoDeploy: true  # deploys every push to the connected branch
+    branch: main
+    autoDeployTrigger: checksPass  # deploy a new commit on main only after its GitHub Actions tests pass
     envVars:
       - key: RUN_WORKER_IN_API
         value: "true"

@@ -142,7 +142,7 @@ pytest
 
 They need the containers from step 3, use their own database (`gateway_test`), and never call Gemini.
 
-GitHub Actions runs the same tests on every push and pull request (`.github/workflows/tests.yml`), with its own Postgres and Redis. No secrets are needed.
+GitHub Actions runs the same tests on every push and pull request (`.github/workflows/tests.yml`), with its own Postgres and Redis. No secrets are needed. Render deploys a new commit on `main` only after these tests pass on it (`autoDeployTrigger: checksPass` in `render.yaml`).
 
 Open http://localhost:8000 for the web UI (log in with the API key from step 4), or http://localhost:8000/docs for the API docs.
 
