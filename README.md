@@ -1,6 +1,6 @@
 # LLM Gateway
 
-[![Tests](https://github.com/Kavayk29/Chatbot/actions/workflows/tests.yml/badge.svg)](https://github.com/Kavayk29/Chatbot/actions/workflows/tests.yml)
+[![Tests](https://github.com/Kavayk29/LLM-Gateway/actions/workflows/tests.yml/badge.svg)](https://github.com/Kavayk29/LLM-Gateway/actions/workflows/tests.yml)
 
 **Live demo:** https://llm-gateway-vwms.onrender.com (free plan: after 15 minutes without visitors it sleeps, and the first visit takes about a minute to wake it).
 
