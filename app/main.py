@@ -19,7 +19,7 @@ setup_logging()
 logger = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).parent / "static"
-CLEANUP_INTERVAL_SECONDS = 24 * 60 * 60
+CLEANUP_INTERVAL_SECONDS = 24 * 60 * 60  # this is 24 hours in seconds, which is the interval for deleting old chats
 # The page may only run our own script, so injected code in a message cannot run.
 PAGE_HEADERS = {
     "Content-Security-Policy": (

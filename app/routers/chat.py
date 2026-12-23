@@ -92,6 +92,7 @@ async def _follow(queued: Queued, user: User) -> AsyncIterator[tuple[str, dict]]
                 return
 
 
+# for post /chat and /chat/stream, which wait for the answer in the same request
 @router.post("/chat", response_model=ChatResponse)
 async def chat(queued: Queued = Depends(ask_and_wait), user: User = Depends(get_current_user)) -> ChatResponse:
     """Send one message and wait for the full reply, with token usage.
