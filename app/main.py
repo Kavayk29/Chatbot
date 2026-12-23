@@ -45,8 +45,17 @@ async def lifespan(app: FastAPI):
     # Runs once when the server starts: open the database connections.
     await storage.connect()
     cleanup = asyncio.create_task(_delete_old_chats_daily())
+    stop_worker, worker_task = asyncio.Event(), None
+    if settings.run_worker_in_api:
+        from app import worker  # only needed in this mode
+
+        worker_task = asyncio.create_task(worker.run(stop_worker))
+        logger.info("worker running inside the API", extra={"concurrency": settings.worker_concurrency})
     yield  # the app serves requests while paused here
-    # Runs once when the server stops: close them cleanly.
+    # Runs once when the server stops: let the worker finish or hand back its answers, then close the connections.
+    if worker_task is not None:
+        stop_worker.set()
+        await asyncio.gather(worker_task, return_exceptions=True)
     cleanup.cancel()
     await storage.disconnect()
 

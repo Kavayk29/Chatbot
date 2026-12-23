@@ -2,6 +2,8 @@
 
 [![Tests](https://github.com/Kavayk29/Chatbot/actions/workflows/tests.yml/badge.svg)](https://github.com/Kavayk29/Chatbot/actions/workflows/tests.yml)
 
+**Live demo:** https://llm-gateway-vwms.onrender.com (free plan: after 15 minutes without visitors it sleeps, and the first visit takes about a minute to wake it).
+
 A production-style FastAPI service that sits between client apps and an LLM (Google Gemini). Clients send chat messages. The gateway handles authentication, validation, conversation memory and streaming, and returns the model's reply along with token usage.
 
 ## Features
@@ -93,6 +95,9 @@ app/
 └── storage.py        # connections, tables, users, chats, sessions and the cache
 tests/                # queue, worker, API and logging tests
 docker-compose.yml    # local Redis and Postgres
+Dockerfile            # one image for the API and the worker
+render.yaml           # Render Blueprint for the free demo
+.github/workflows/    # CI: the tests on every push
 ```
 
 Only the worker calls Gemini. Switching the LLM provider changes only `llm.py`.
@@ -140,6 +145,31 @@ They need the containers from step 3, use their own database (`gateway_test`), a
 GitHub Actions runs the same tests on every push and pull request (`.github/workflows/tests.yml`), with its own Postgres and Redis. No secrets are needed.
 
 Open http://localhost:8000 for the web UI (log in with the API key from step 4), or http://localhost:8000/docs for the API docs.
+
+### Run it in Docker
+
+```bash
+docker build -t llm-gateway .
+docker run -p 8000:8000 --env-file .env -e RUN_WORKER_IN_API=true \
+  -e DATABASE_URL=postgresql://gateway:gateway_local@host.docker.internal:5432/gateway \
+  -e REDIS_URL=redis://host.docker.internal:6379/0 llm-gateway
+```
+
+The same image runs the worker with `docker run ... llm-gateway python -m app.worker`.
+
+## Deploy (free demo)
+
+The demo runs on free plans that sleep when nobody uses them: **Render** (the app), **Neon** (Postgres) and **Upstash** (Redis).
+`RUN_WORKER_IN_API=true` runs the worker inside the API process, so one free Render service is enough.
+In production, leave it off and run workers as their own service, so they scale separately.
+
+1. **Neon:** create a project and copy the **direct** connection string (the host without `-pooler`, because the worker uses `LISTEN`). Keep `?sslmode=require` and remove `&channel_binding=require`.
+2. **Upstash:** create a Redis database and copy its `rediss://` address.
+3. **Render:** New > Blueprint, pick this repo. `render.yaml` sets everything else. Fill in the secrets it asks for: `GEMINI_API_KEY`, `DATABASE_URL`, `REDIS_URL`, `BASE_URL` (the service's `https://...onrender.com` address) and the Google login values.
+4. **Google Cloud Console:** add `https://<your-service>.onrender.com/auth/callback` to the OAuth client's authorized redirect URIs.
+5. Create an API user for Postman from your PC, pointing at Neon: `DATABASE_URL=<neon url> python -m app.create_user NAME`.
+
+The free service sleeps after 15 minutes without visitors and takes about a minute to wake, so open the link a minute before a demo.
 
 ### Turn on Google login
 
@@ -249,6 +279,7 @@ All settings come from environment variables or `.env`. See `.env.example`.
 | `LLM_MAX_RETRIES` | `3` | Extra attempts after a temporary failure |
 | `LLM_TOTAL_TIMEOUT_SECONDS` | `120` | Limit for the first words of a reply, including retries |
 | `LLM_STREAM_MAX_SECONDS` | `300` | Limit for a whole reply |
+| `RUN_WORKER_IN_API` | `false` | `true` runs the worker inside the API process (one free server) |
 | `WORKER_CONCURRENCY` | `10` | Chats one worker answers at the same time |
 | `WORKER_SHUTDOWN_SECONDS` | `20` | Time a stopping worker gets to finish its answers |
 | `LEASE_SECONDS` | `30` | A worker that is silent for this long is replaced |
@@ -322,5 +353,6 @@ SELECT sum(cost_usd) FROM messages WHERE created_at > now() - interval '1 day';
 - [x] Server-side message queue with workers and live updates
 - [x] Structured logging of latency, tokens and cost
 - [x] pytest suite
-- [ ] GitHub Actions CI
-- [ ] Docker image and deployment (Render + Upstash + Neon)
+- [x] GitHub Actions CI
+- [x] Docker image
+- [x] Deployment (Render + Upstash + Neon)
