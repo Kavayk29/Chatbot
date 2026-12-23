@@ -1,0 +1,63 @@
+# Runs the whole test suite on GitHub's computers on every push and pull request.
+# The tests use a fake Gemini, so no API key or other secret is needed here.
+name: Tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:  # a "Run workflow" button in the Actions tab
+
+# A newer push to the same branch cancels the older run, which saves minutes.
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read  # this workflow only reads the code
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15  # a stuck test cannot use up the free minutes
+
+    # The same databases, versions and login as docker-compose.yml, so the tests find them as on your PC.
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: gateway
+          POSTGRES_PASSWORD: gateway_local
+          POSTGRES_DB: gateway
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U gateway"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 20
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 20
+
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v7
+
+      - name: Install Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip  # reuses downloaded packages, so later runs are faster
+          cache-dependency-path: requirements*.txt
+
+      - name: Install packages
+        run: pip install -r requirements-dev.txt
+
+      - name: Run the tests
+        run: pytest -v
