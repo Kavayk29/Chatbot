@@ -1,5 +1,6 @@
 import secrets
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -14,6 +15,13 @@ class Settings(BaseSettings):
     gemini_api_key: str = Field(min_length=1)
     gemini_model: str = "gemini-2.5-flash"
     max_input_chars: int = 4000
+    # Prices per 1M tokens in USD, from https://ai.google.dev/gemini-api/docs/pricing (paid tier).
+    # Output includes the model's thinking tokens. Update both when you change GEMINI_MODEL.
+    gemini_input_price_per_million: float = 0.30
+    gemini_output_price_per_million: float = 2.50
+    # Logs go to stdout. "json" for deployed servers (log tools read it), "text" to read in your terminal.
+    log_format: Literal["text", "json"] = "text"
+    log_level: str = "INFO"
     # Gemini calls. No browser waits on them (the worker makes them), so long answers get enough time.
     llm_timeout_seconds: float = 60.0  # one attempt, or the wait for the next piece of a stream
     llm_max_retries: int = 3  # extra attempts after the first one, for temporary errors only

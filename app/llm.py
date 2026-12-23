@@ -6,7 +6,9 @@ Temporary failures are retried. If Gemini still fails, callers get an LLMError t
 import asyncio
 import logging
 import random
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextvars import ContextVar
 
 import httpx2
 from google import genai
@@ -42,6 +44,24 @@ class LLMTimeoutError(LLMError):
 
 class EmptyReplyError(LLMError):
     message = "The AI service gave no answer to this message. Please try again or change it."
+
+
+def cost_usd(input_tokens: int, output_tokens: int) -> float:
+    """What a call costs on the paid tier. output_tokens must include the thinking tokens."""
+    return (
+        input_tokens * settings.gemini_input_price_per_million
+        + output_tokens * settings.gemini_output_price_per_million
+    ) / 1_000_000
+
+
+_spend: ContextVar[list[float] | None] = ContextVar("llm_spend", default=None)
+
+
+def track_spend() -> list[float]:
+    """Collect the cost of every summary made from now on in this task, so the worker can add it to the answer."""
+    costs: list[float] = []
+    _spend.set(costs)
+    return costs
 
 
 # ---------- Retries ----------
@@ -102,10 +122,11 @@ def _build_request(conversation: Conversation) -> tuple[list[types.Content], typ
 
 
 class ReplyStream:
-    """The pieces of a reply. `usage` is complete once the last piece was read."""
+    """The pieces of a reply. `usage` and `thinking_tokens` are complete once the last piece was read."""
 
     def __init__(self, deadline: float) -> None:
         self.usage = Usage(input_tokens=0, output_tokens=0)
+        self.thinking_tokens = 0  # the model's hidden reasoning, billed as output but not in the reply
         self._deadline = deadline
         self.first = ""
         self._texts: AsyncIterator[str] | None = None
@@ -127,6 +148,7 @@ class ReplyStream:
                     input_tokens=usage.prompt_token_count or 0,
                     output_tokens=usage.candidates_token_count or 0,
                 )
+                self.thinking_tokens = usage.thoughts_token_count or 0
             if chunk.text:
                 yield chunk.text
 
@@ -179,6 +201,7 @@ async def summarize(old_summary: str, messages: list[Message]) -> str:
         transcript=transcript,
         max_words=settings.summary_max_tokens * 3 // 4,  # ~0.75 words per token
     )
+    started = time.perf_counter()
     response = await _with_retries(
         lambda: client.aio.models.generate_content(
             model=settings.gemini_model,
@@ -188,5 +211,21 @@ async def summarize(old_summary: str, messages: list[Message]) -> str:
             ),
         ),
         settings.summary_timeout_seconds,
+    )
+    usage = response.usage_metadata
+    input_tokens = (usage.prompt_token_count or 0) if usage else 0
+    output_tokens = ((usage.candidates_token_count or 0) + (usage.thoughts_token_count or 0)) if usage else 0
+    cost = cost_usd(input_tokens, output_tokens)
+    if (costs := _spend.get()) is not None:
+        costs.append(cost)
+    logger.info(
+        "summary",
+        extra={
+            "folded_messages": len(messages),
+            "duration_ms": round((time.perf_counter() - started) * 1000),
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "cost_usd": round(cost, 8),
+        },
     )
     return (response.text or "").strip()

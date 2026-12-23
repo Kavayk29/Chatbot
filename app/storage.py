@@ -77,7 +77,10 @@ ALTER TABLE messages
     ADD COLUMN IF NOT EXISTS lease_until       TIMESTAMPTZ,  -- the claim ends then, unless renewed
     ADD COLUMN IF NOT EXISTS error             TEXT,
     ADD COLUMN IF NOT EXISTS input_tokens      INTEGER,
-    ADD COLUMN IF NOT EXISTS output_tokens     INTEGER;
+    ADD COLUMN IF NOT EXISTS output_tokens     INTEGER,
+    ADD COLUMN IF NOT EXISTS thinking_tokens   INTEGER,        -- replies only; billed as output
+    ADD COLUMN IF NOT EXISTS cost_usd          NUMERIC(14, 8), -- Gemini spend: the answer's on replies, wasted tries' on questions
+    ADD COLUMN IF NOT EXISTS request_id        TEXT;           -- questions only: ties the API and worker logs together
 -- One answer per question, one question at a time per chat, and one row per client request.
 CREATE UNIQUE INDEX IF NOT EXISTS messages_one_reply ON messages (reply_to);
 CREATE UNIQUE INDEX IF NOT EXISTS messages_one_processing ON messages (conversation_id) WHERE status = 'processing';

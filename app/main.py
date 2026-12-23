@@ -10,9 +10,12 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from app import storage
 from app.config import get_settings
+from app.logging_setup import setup_logging
+from app.request_log import RequestLogMiddleware
 from app.routers import auth, chat, conversations
 
 settings = get_settings()
+setup_logging()
 logger = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -31,7 +34,7 @@ async def _delete_old_chats_daily() -> None:
     while True:
         try:
             deleted = await storage.delete_old_conversations()
-            logger.info("Cleanup: deleted %d old chats", deleted)
+            logger.info("cleanup", extra={"deleted_chats": deleted})
         except Exception:
             logger.exception("Cleanup failed; trying again tomorrow")
         await asyncio.sleep(CLEANUP_INTERVAL_SECONDS)
@@ -58,6 +61,8 @@ app.add_middleware(
     same_site="lax",
     https_only=settings.cookie_secure,
 )
+# Added last, so it runs first and its log line covers the whole request.
+app.add_middleware(RequestLogMiddleware)
 app.include_router(auth.router)
 app.include_router(chat.router)
 app.include_router(conversations.router)

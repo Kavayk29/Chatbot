@@ -1,5 +1,7 @@
 # LLM Gateway
 
+[![Tests](https://github.com/Kavayk29/Chatbot/actions/workflows/tests.yml/badge.svg)](https://github.com/Kavayk29/Chatbot/actions/workflows/tests.yml)
+
 A production-style FastAPI service that sits between client apps and an LLM (Google Gemini). Clients send chat messages. The gateway handles authentication, validation, conversation memory and streaming, and returns the model's reply along with token usage.
 
 ## Features
@@ -18,6 +20,8 @@ A production-style FastAPI service that sits between client apps and an LLM (Goo
 - **Retries and time limits.** Temporary Gemini failures are retried with exponential backoff and jitter, within a total time limit. If Gemini still fails, the message is marked as failed, and the user can retry or remove it.
 - **One answer at a time per chat**, guaranteed by a unique index in PostgreSQL. Different chats are answered in parallel.
 - **Safe repeats.** A request sent twice because of a bad network is saved once (`client_message_id`).
+- **Structured logs.** One JSON line per request and per answer, with queue wait, time to first word, total time, tokens and cost. A request id ties the API's and the worker's lines together. No message text is logged.
+- **Cost per answer** saved in PostgreSQL, including the model's thinking tokens.
 - **Configuration from environment variables** with fail-fast validation at startup (pydantic-settings).
 
 ## Architecture
@@ -71,6 +75,8 @@ app/
 ├── worker.py         # separate process: takes messages from the queue and answers them
 ├── main.py           # the API: app, lifespan (connects databases on startup), /health
 ├── config.py         # all settings, read from env variables / .env
+├── logging_setup.py  # JSON or text log lines, with the request id on each
+├── request_log.py    # request id and one log line per HTTP request
 ├── auth.py           # session cookie or API key to user
 ├── create_user.py    # command: add a user and print their API key
 ├── models.py         # request and response shapes
@@ -85,7 +91,7 @@ app/
 ├── llm.py            # Gemini calls: streamed reply, summary
 ├── static/           # web UI
 └── storage.py        # connections, tables, users, chats, sessions and the cache
-tests/                # queue, worker and API tests
+tests/                # queue, worker, API and logging tests
 docker-compose.yml    # local Redis and Postgres
 ```
 
@@ -130,6 +136,8 @@ pytest
 ```
 
 They need the containers from step 3, use their own database (`gateway_test`), and never call Gemini.
+
+GitHub Actions runs the same tests on every push and pull request (`.github/workflows/tests.yml`), with its own Postgres and Redis. No secrets are needed.
 
 Open http://localhost:8000 for the web UI (log in with the API key from step 4), or http://localhost:8000/docs for the API docs.
 
@@ -230,6 +238,10 @@ All settings come from environment variables or `.env`. See `.env.example`.
 |---|---|---|
 | `GEMINI_API_KEY` | (required) | Google AI Studio key |
 | `GEMINI_MODEL` | `gemini-2.5-flash` | Model used for replies and summaries |
+| `GEMINI_INPUT_PRICE_PER_MILLION` | `0.30` | Paid-tier USD price per 1M input tokens, for cost logs |
+| `GEMINI_OUTPUT_PRICE_PER_MILLION` | `2.50` | Same for output, which includes thinking tokens |
+| `LOG_FORMAT` | `text` | `text` for your terminal, `json` when deployed |
+| `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR` |
 | `MAX_INPUT_CHARS` | `4000` | Longest message accepted |
 | `HISTORY_MAX_TOKENS` | `8000` | Token budget for summary + messages per call |
 | `SUMMARY_MAX_TOKENS` | `500` | Cap on the rolling summary |
@@ -255,6 +267,34 @@ All settings come from environment variables or `.env`. See `.env.example`.
 | `SESSION_MAX_SECONDS` | `2592000` | Longest a login can last |
 | `OAUTH_STATE_SECRET` | random at startup | Set a fixed value when running several servers |
 
+## Logs
+
+Both processes write one line per event to stdout. Docker, Render or a log service collects them from there.
+Set `LOG_FORMAT=json` when deployed, so a log tool can filter and add up the fields.
+
+Every response has an `X-Request-ID` header. A caller may send its own (8 to 64 letters, digits, `.`, `_` or `-`).
+The id is saved with the message, so the worker's lines carry it too. Search for it to follow one message:
+
+```json
+{"logger": "app.request", "event": "request", "request_id": "demo-trace-001", "method": "POST", "path": "/messages", "status": 202, "duration_ms": 21, "user_id": 1}
+{"logger": "app.worker", "event": "answer", "request_id": "demo-trace-001", "result": "done", "message_id": 1, "attempt": 1, "user_id": 1, "model": "gemini-3.5-flash-lite", "queue_wait_ms": 8, "first_word_ms": 1779, "total_ms": 1935, "input_tokens": 23, "output_tokens": 47, "thinking_tokens": 0, "cost_usd": 0.0001244}
+```
+
+| Field | Meaning |
+|---|---|
+| `result` | `done`, `retry` (broke off, tried again), `failed` or `dropped` (chat deleted, or another worker took over) |
+| `queue_wait_ms` | From sending to the start of this attempt. It includes waiting behind the chat's earlier messages, earlier tries and the time before a Retry, so compare it across many chats before adding workers |
+| `first_word_ms` | From the worker taking it to Gemini's first words: what the user feels most |
+| `total_ms` | The whole attempt |
+| `cost_usd` | This attempt's cost, including a summary made for it (`summary_cost_usd`) and the words a broken reply sent. At the paid-tier prices in the config; on the free tier the real cost is $0 |
+
+Summary calls write a `summary` line with their own tokens and cost. Log lines never contain message text, API keys, cookies or emails.
+Costs are also saved in Postgres, so they outlive the logs. An answer's row holds what produced it, and a question's row holds what its broken or failed tries cost. So the sum is everything spent:
+
+```sql
+SELECT sum(cost_usd) FROM messages WHERE created_at > now() - interval '1 day';
+```
+
 ## Design decisions
 
 - **The server owns the history.** Clients send only the new message and the `conversation_id`, so they can't inject fake earlier messages.
@@ -267,6 +307,8 @@ All settings come from environment variables or `.env`. See `.env.example`.
 - **Leases and claim tokens instead of a lock with a timeout.** A long answer keeps renewing its lease, a dead worker is replaced quickly, and a worker that lost its lease cannot save.
 - **The first live event is a snapshot of the whole chat.** Refresh, reconnect and a second device all use this one path.
 - **Postgres holds the truth, and Redis only makes it fast.** Every cached chat has a version number that must match Postgres.
+- **Logs go to stdout, not to files.** Deployed disks are wiped on restart, and several processes would write separate files. The platform collects stdout from every process in one place.
+- **Ids in logs, never content.** Logs are kept longer and read by more people than the database, so they hold only ids, times, counts and costs.
 
 ## Roadmap
 
@@ -278,7 +320,7 @@ All settings come from environment variables or `.env`. See `.env.example`.
 - [x] Google login, sessions and web UI
 - [x] Retries with backoff on 429/5xx, clean 503/504 errors
 - [x] Server-side message queue with workers and live updates
-- [ ] Structured logging of latency, tokens and cost
+- [x] Structured logging of latency, tokens and cost
 - [x] pytest suite
 - [ ] GitHub Actions CI
 - [ ] Docker image and deployment (Render + Upstash + Neon)

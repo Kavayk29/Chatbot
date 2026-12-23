@@ -15,6 +15,7 @@ from fastapi import Header, HTTPException, Request, Response, status
 
 from app import storage
 from app.config import get_settings
+from app.logging_setup import set_user
 from app.models import Session, User
 
 settings = get_settings()
@@ -95,4 +96,5 @@ async def get_current_user(request: Request, x_api_key: str | None = Header(defa
     if user is None:
         detail = "Invalid API key" if x_api_key is not None else "Not logged in"
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=detail)
+    set_user(user.id)
     return user

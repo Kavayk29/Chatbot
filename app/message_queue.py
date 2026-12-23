@@ -16,12 +16,14 @@ Rules, enforced by Postgres so that any number of workers can run:
 
 import uuid
 from dataclasses import dataclass
+from decimal import Decimal
 
 import asyncpg
 
 from app import storage
 from app.config import get_settings
 from app.history import Conversation
+from app.logging_setup import current_request_id
 
 settings = get_settings()
 
@@ -54,6 +56,9 @@ class Job:
     text: str
     attempts: int  # including this one
     token: str
+    request_id: str | None = None  # of the request that sent it, for the logs
+    user_id: int | None = None  # who sent it, for the logs
+    queue_wait_ms: int = 0  # from sending to the start of this attempt
 
 
 # ---------- For the API ----------
@@ -85,10 +90,10 @@ async def enqueue(owner_id: int, text: str, conversation_id: str | None, client_
                     raise ChatNotFound()
             message_id = await conn.fetchval(
                 """
-                INSERT INTO messages (conversation_id, role, text, status, sender_id, client_message_id)
-                VALUES ($1, 'user', $2, 'waiting', $3, $4) RETURNING id
+                INSERT INTO messages (conversation_id, role, text, status, sender_id, client_message_id, request_id)
+                VALUES ($1, 'user', $2, 'waiting', $3, $4, $5) RETURNING id
                 """,
-                conversation_id, text, owner_id, client_message_id,
+                conversation_id, text, owner_id, client_message_id, current_request_id(),
             )
             await _notify(conn)
     except asyncpg.UniqueViolationError:
@@ -204,11 +209,17 @@ async def claim() -> Job | None:
         UPDATE messages SET status = 'processing', attempts = attempts + 1, claim_token = $1,
                             lease_until = now() + make_interval(secs => $2)
         FROM next WHERE messages.id = next.id
-        RETURNING messages.id, conversation_id, text, attempts
+        RETURNING messages.id, conversation_id, text, attempts, request_id, sender_id,
+                  (extract(epoch FROM now() - created_at) * 1000)::int AS queue_wait_ms
         """,
         token, settings.lease_seconds,
     )
-    return Job(row["id"], row["conversation_id"], row["text"], row["attempts"], token) if row else None
+    if row is None:
+        return None
+    return Job(
+        row["id"], row["conversation_id"], row["text"], row["attempts"], token,
+        row["request_id"], row["sender_id"], row["queue_wait_ms"],
+    )
 
 
 async def renew_lease(job: Job) -> bool:
@@ -230,6 +241,18 @@ async def fail(job: Job, error: str) -> bool:
     return await _update_claimed(job, "status = 'failed', claim_token = NULL, lease_until = NULL, error = $3", error)
 
 
+async def add_cost(job: Job, cost_usd: float) -> None:
+    """Record Gemini spending that produced no saved answer (an attempt that broke off or failed).
+
+    It goes on the question's row, so the sum of messages.cost_usd is everything that was spent.
+    No claim check: the money was spent either way.
+    """
+    await storage.postgres().execute(
+        "UPDATE messages SET cost_usd = coalesce(cost_usd, 0) + $2 WHERE id = $1",
+        job.message_id, Decimal(f"{cost_usd:.8f}"),
+    )
+
+
 async def _update_claimed(job: Job, assignments: str, *values) -> bool:
     """Change a question only if this worker still holds it."""
     result = await storage.postgres().execute(
@@ -239,7 +262,10 @@ async def _update_claimed(job: Job, assignments: str, *values) -> bool:
     return result != "UPDATE 0"
 
 
-async def complete(job: Job, conversation: Conversation, reply: str, input_tokens: int, output_tokens: int) -> int | None:
+async def complete(
+    job: Job, conversation: Conversation, reply: str,
+    input_tokens: int, output_tokens: int, thinking_tokens: int = 0, cost_usd: float = 0.0,
+) -> int | None:
     """Save the reply and mark the question done, together. Returns the chat's new version.
 
     None means this worker no longer holds the question (or the chat was deleted), and nothing was saved.
@@ -259,10 +285,12 @@ async def complete(job: Job, conversation: Conversation, reply: str, input_token
             return None
         await conn.execute(
             """
-            INSERT INTO messages (conversation_id, role, text, reply_to, input_tokens, output_tokens)
-            VALUES ($1, 'model', $2, $3, $4, $5)
+            INSERT INTO messages
+                (conversation_id, role, text, reply_to, input_tokens, output_tokens, thinking_tokens, cost_usd)
+            VALUES ($1, 'model', $2, $3, $4, $5, $6, $7)
             """,
-            job.conversation_id, reply, job.message_id, input_tokens, output_tokens,
+            job.conversation_id, reply, job.message_id, input_tokens, output_tokens, thinking_tokens,
+            Decimal(f"{cost_usd:.8f}"),
         )
         version = await conn.fetchval(
             """

@@ -7,6 +7,7 @@ Start as many as you need. Each one answers up to WORKER_CONCURRENCY chats at th
 import asyncio
 import logging
 import signal
+import time
 
 import asyncpg
 
@@ -14,7 +15,8 @@ from app import live, message_queue, storage
 from app.chat_service import load_history
 from app.config import get_settings
 from app.history import Message
-from app.llm import LLMError, open_stream
+from app.llm import LLMError, cost_usd, open_stream, track_spend
+from app.logging_setup import request_context, setup_logging
 from app.message_queue import Job
 
 settings = get_settings()
@@ -29,38 +31,46 @@ DATABASE_RETRY_SECONDS = 2
 
 async def answer(job: Job) -> None:
     """Ask Gemini, pass the words on live, then save the complete answer."""
+    log = AnswerLog(job, time.perf_counter())
     if job.attempts > settings.message_max_attempts:  # earlier workers died while answering it
-        return await _fail(job, UNKNOWN_ERROR)
+        return await _fail(job, UNKNOWN_ERROR, log, "WorkerDied")
 
+    summary_costs = track_spend()  # a summary made while loading the history is part of this attempt's cost
+    stream = None
     await live.publish_started(job.conversation_id, job.message_id)
     try:
         conversation = await load_history(job.conversation_id, Message(role="user", text=job.text))
         if conversation is None:
-            return  # the chat was deleted
+            return log.write("dropped", error_type="ChatDeleted")
         try:
             stream = await open_stream(conversation)
         except LLMError as error:  # llm.py has already retried this several times
-            return await _fail(job, error.message)
+            await _record_waste(job, log, None, summary_costs)
+            return await _fail(job, error.message, log, type(error).__name__)
+        log.first_word()
         pieces: list[str] = []
         async for piece in stream:
             pieces.append(piece)
             await live.publish(job.conversation_id, "piece", job.message_id, text=piece)
         reply = "".join(pieces)
+        spend = log.add_usage(stream, summary_costs)
         version = await message_queue.complete(
-            job, conversation, reply, stream.usage.input_tokens, stream.usage.output_tokens
+            job, conversation, reply, stream.usage.input_tokens, stream.usage.output_tokens,
+            spend["thinking_tokens"], spend["cost_usd"],
         )
     except Exception as error:
         known = isinstance(error, LLMError)
-        logger.warning("Message %d, attempt %d broke off: %r", job.message_id, job.attempts, error, exc_info=not known)
+        logger.warning("answer broke off", extra={"message_id": job.message_id}, exc_info=not known)
+        await _record_waste(job, log, stream, summary_costs)
         if job.attempts >= settings.message_max_attempts:
-            return await _fail(job, error.message if known else UNKNOWN_ERROR)
+            return await _fail(job, error.message if known else UNKNOWN_ERROR, log, type(error).__name__)
         if await message_queue.put_back(job, delay_seconds=settings.llm_retry_base_seconds * 2 ** (job.attempts - 1)):
             await live.publish(job.conversation_id, "reset", job.message_id)
-        return
+        return log.write("retry", error_type=type(error).__name__)
 
     if version is None:
-        logger.warning("Message %d: another worker took over or the chat was deleted; answer dropped", job.message_id)
-        return
+        return log.write("dropped", error_type="ClaimLost")  # another worker took over, or the chat was deleted
+    log.write("done")
     # Everything is saved now. Only then tell the pages and refresh the cache.
     # "done" carries the whole text, in case a page missed some of the live words.
     await live.publish(job.conversation_id, "done", job.message_id, text=reply)
@@ -69,7 +79,67 @@ async def answer(job: Job) -> None:
     await storage.save_hot(job.conversation_id, conversation)
 
 
-async def _fail(job: Job, error: str) -> None:
+async def _record_waste(job: Job, log: "AnswerLog", stream, summary_costs: list[float]) -> None:
+    """Gemini bills a reply that broke off for the words it did send. Save that, so no spending goes missing."""
+    spend = log.add_usage(stream, summary_costs)
+    if spend["cost_usd"] > 0:
+        try:
+            await message_queue.add_cost(job, spend["cost_usd"])
+        except DATABASE_ERRORS as error:
+            logger.warning("could not save the cost", extra={"message_id": job.message_id, "error": repr(error)})
+
+
+class AnswerLog:
+    """Collects the times of one attempt and writes its log line: how long the user waited, and what it cost."""
+
+    def __init__(self, job: Job, started: float) -> None:
+        self.job, self.started = job, started
+        self.first_word_ms: int | None = None
+        self.usage: dict = {}
+
+    def _ms(self) -> int:
+        return round((time.perf_counter() - self.started) * 1000)
+
+    def first_word(self) -> None:
+        self.first_word_ms = self._ms()
+
+    def add_usage(self, stream, summary_costs: list[float]) -> dict:
+        """Tokens and cost of this attempt so far: the reply (even a broken one) plus any summary."""
+        fields: dict = {}
+        cost = sum(summary_costs)
+        if summary_costs:
+            fields["summary_cost_usd"] = round(cost, 8)
+        if stream is not None:
+            usage, thinking = stream.usage, getattr(stream, "thinking_tokens", 0)
+            cost += cost_usd(usage.input_tokens, usage.output_tokens + thinking)
+            fields |= {"input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens, "thinking_tokens": thinking}
+        fields["cost_usd"] = round(cost, 8)
+        self.usage = fields
+        return {"thinking_tokens": fields.get("thinking_tokens", 0), "cost_usd": cost}
+
+    def write(self, result: str, **fields) -> None:
+        level = logging.INFO if result == "done" else logging.WARNING
+        logger.log(
+            level,
+            "answer",
+            extra={
+                "result": result,
+                "message_id": self.job.message_id,
+                "conversation_id": self.job.conversation_id,
+                "attempt": self.job.attempts,
+                "user_id": self.job.user_id,
+                "model": settings.gemini_model,
+                "queue_wait_ms": self.job.queue_wait_ms,
+                "first_word_ms": self.first_word_ms,
+                "total_ms": self._ms(),
+                **self.usage,
+                **fields,
+            },
+        )
+
+
+async def _fail(job: Job, error: str, log: AnswerLog, error_type: str) -> None:
+    log.write("failed", error_type=error_type)
     if await message_queue.fail(job, error):
         await live.publish(job.conversation_id, "failed", job.message_id, error=error)
 
@@ -82,11 +152,13 @@ async def _keep_lease(job: Job) -> None:
             if not await message_queue.renew_lease(job):
                 return
         except DATABASE_ERRORS as error:
-            logger.warning("Could not renew the lease of message %d: %r", job.message_id, error)
+            logger.warning("could not renew the lease", extra={"message_id": job.message_id, "error": repr(error)})
 
 
 async def process(job: Job) -> None:
     """Answer one question while keeping its lease alive."""
+    # This task's log lines carry the id of the request that sent the question.
+    request_context.set({"request_id": job.request_id, "user_id": None})
     work = asyncio.create_task(answer(job))
     lease = asyncio.create_task(_keep_lease(job))
     try:
@@ -94,7 +166,7 @@ async def process(job: Job) -> None:
         if work.done():
             work.result()  # raises if even the error handling failed
         else:
-            logger.warning("Message %d: lease lost, stopping", job.message_id)
+            logger.warning("lease lost, stopping", extra={"message_id": job.message_id})
     except asyncio.CancelledError:  # the worker is shutting down: hand the question to another worker
         work.cancel()
         await asyncio.gather(work, return_exceptions=True)
@@ -103,7 +175,7 @@ async def process(job: Job) -> None:
         raise
     except Exception:
         # For example, Postgres is down. The lease runs out and the question is picked up again.
-        logger.exception("Message %d: could not save the result", job.message_id)
+        logger.exception("could not save the result", extra={"message_id": job.message_id})
     finally:
         work.cancel()
         lease.cancel()
@@ -172,15 +244,14 @@ async def run(stop: asyncio.Event) -> None:
 
 
 async def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    logging.getLogger("httpx2").setLevel(logging.WARNING)
+    setup_logging()
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for name in ("SIGINT", "SIGTERM", "SIGBREAK"):  # SIGBREAK exists only on Windows
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), lambda *_: loop.call_soon_threadsafe(stop.set))
     await storage.connect()
-    logger.info("Worker ready, up to %d chats at once", settings.worker_concurrency)
+    logger.info("worker ready", extra={"concurrency": settings.worker_concurrency})
     try:
         await run(stop)
     finally:
