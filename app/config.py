@@ -30,6 +30,9 @@ class Settings(BaseSettings):
     llm_stream_max_seconds: float = 300.0  # a whole reply
     summary_timeout_seconds: float = 20.0  # summarizing old messages, including retries
     # The message queue and its workers.
+    # true: the API also runs the worker in its own process. For a single free server (the demo).
+    # false: run workers separately with `python -m app.worker`, so they scale on their own.
+    run_worker_in_api: bool = False
     worker_concurrency: int = Field(default=10, ge=1)  # chats that one worker answers at the same time
     worker_shutdown_seconds: float = 20.0  # a stopping worker may finish its answers for this long
     lease_seconds: float = 30.0  # a worker that is silent for this long is considered dead
